@@ -1,0 +1,16 @@
+{
+  "name": "dcs-funk",
+  "private": true,
+  "type": "module",
+  "description": "Funkspruch-Studio: English text to realistic fighter-pilot radio calls (OGG/WAV/MP3) for DCS World missions. Runs fully in the browser.",
+  "scripts": {
+    "test": "node --test tools/test.mjs",
+    "vendor": "node tools/vendor.mjs",
+    "samples": "node tools/make-samples.mjs",
+    "serve": "node tools/serve.mjs"
+  },
+  "devDependencies": {
+    "kokoro-js": "1.2.1",
+    "wasm-media-encoders": "0.7.0"
+  }
+}
