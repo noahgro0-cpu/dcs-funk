@@ -66,7 +66,8 @@ function scaleTo(x, target) {
 }
 
 // Kokoro pads its output with silence; radio calls start and stop tight.
-export function trimSilence(x, sr, thr = 0.012, marginMs = 25) {
+// Low threshold and wide margin: soft word endings (s, t, f) must survive.
+export function trimSilence(x, sr, thr = 0.004, marginMs = 120) {
   let s = 0, e = x.length - 1;
   while (s < x.length && Math.abs(x[s]) < thr) s++;
   while (e > s && Math.abs(x[e]) < thr) e--;
@@ -149,7 +150,9 @@ export function renderRadio(voice, srIn, opts = {}) {
   const keyLead = withSquelch ? ms(110) : ms(30);       // carrier open before speech
   const tail = withSquelch ? ms(70 + 200 * P.squelch) : ms(40);
   const pad = ms(40);
-  const keyOn = pad, vStart = keyOn + keyLead, keyOff = vStart + v.length;
+  // Keyed but silent before and after the words, so the first and last word are clear.
+  const speechPad = ms(opts.speechPadMs ?? 500);
+  const keyOn = pad, vStart = keyOn + keyLead + speechPad, keyOff = vStart + v.length + speechPad;
   const n = keyOff + tail + pad;
   const x = new Float32Array(n);
   x.set(v, vStart);
