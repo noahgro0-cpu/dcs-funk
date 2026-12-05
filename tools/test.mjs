@@ -79,7 +79,8 @@ for (const preset of Object.keys(PRESETS)) {
       assert.ok(out.every(Number.isFinite), 'no NaN/Infinity');
       assert.ok(peak(out) <= 0.8915 && peak(out) > 0.85, `peak ${peak(out)}`);
       const sec = out.length / SR_OUT;
-      assert.ok(sec > 2 && sec < 2.7, `length ${sec}s`);
+      // 2 s speech + 2 × 0.5 s pause + key-up and squelch tail
+      assert.ok(sec > 3 && sec < 3.8, `length ${sec}s`);
       if (preset !== 'leicht') {
         // The test signal has 8 dB more energy below 200 Hz than in the speech band.
         const mid = bandEnergy(out, SR_OUT, 600, 2600);
@@ -110,9 +111,10 @@ test('empty speech fails loudly', () => {
 });
 
 test('joinChunks trims and inserts gaps', () => {
-  const a = new Float32Array(2400).fill(0.5), z = new Float32Array(2400);
+  const a = new Float32Array(2400).fill(0.5), z = new Float32Array(9600);
   const out = joinChunks([Float32Array.from([...z, ...a, ...z]), a], 24000, 100);
-  assert.ok(Math.abs(out.length - (2400 + 2400 + 2400 + 2 * 600)) < 1300);
+  // chunk 1: 120 ms margin (2880) + 2400 + 2880; gap 2400; chunk 2: 2400
+  assert.equal(out.length, 2880 + 2400 + 2880 + 2400 + 2400);
   assert.equal(joinChunks([z], 24000).length, 0);
 });
 
