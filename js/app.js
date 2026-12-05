@@ -181,7 +181,10 @@ function speak(sentences, voice, speed, onStep) {
 let current = null; // { blob, url, samples, name }
 const history = [];
 
-function showError(msg) { el.error.textContent = msg; el.error.hidden = !msg; }
+function showError(msg) {
+  if (/Failed to fetch|NetworkError|Load failed/i.test(msg)) msg = 'Keine Internetverbindung: Diese Stimme ist noch nicht auf diesem Computer gespeichert. Einmal mit Internet starten, dann sind alle Stimmen auch offline verfügbar.';
+  el.error.textContent = msg; el.error.hidden = !msg;
+}
 
 function updateTx(sub) {
   el.tx.disabled = !ready || busy;
@@ -332,5 +335,5 @@ renderHistory();
 drawWave();
 updateTx();
 setStatus('Lade Sprachmodell …');
-worker.postMessage({ type: 'load', backend: S.cpuOnly ? 'wasm' : 'auto' });
+worker.postMessage({ type: 'load', backend: S.cpuOnly ? 'wasm' : 'auto', voices: VOICES.map((v) => v.id) });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

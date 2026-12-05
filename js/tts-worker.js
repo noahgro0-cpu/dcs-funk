@@ -28,7 +28,26 @@ async function tryLoad(device, dtype) {
   return model;
 }
 
-async function load(backend) {
+// Kokoro fetches each voice on first use and caches it under this exact URL.
+// Fetching all offered voices up front makes every voice work offline later.
+async function prefetchVoices(ids = []) {
+  try {
+    const cache = await caches.open('kokoro-voices');
+    for (const id of ids) {
+      const url = `https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/${id}.bin`;
+      if (await cache.match(url)) continue;
+      const r = await fetch(url);
+      if (r.ok) await cache.put(url, new Response(await r.arrayBuffer(), { headers: r.headers }));
+    }
+  } catch { /* offline or no cache: voices still load on first use */ }
+}
+
+async function load(backend, voices) {
+  await loadModel(backend);
+  prefetchVoices(voices);
+}
+
+async function loadModel(backend) {
   let gpu = null;
   if (backend !== 'wasm' && 'gpu' in navigator) gpu = await navigator.gpu.requestAdapter().catch(() => null);
   // A software adapter (SwiftShader) is far slower than the CPU path.
@@ -58,7 +77,7 @@ async function speak({ id, sentences, voice, speed }) {
 }
 
 self.onmessage = ({ data }) => {
-  const job = data.type === 'load' ? () => load(data.backend) : () => speak(data);
+  const job = data.type === 'load' ? () => load(data.backend, data.voices) : () => speak(data);
   // One job at a time: the model is not re-entrant.
   queue = queue.then(job).catch((e) => postMessage({ type: 'error', id: data.id, message: e?.message || String(e) }));
 };
