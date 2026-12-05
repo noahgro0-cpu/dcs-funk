@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Funkspruch-Studio</title>
+<meta name="description" content="Englischen Text in realistische Pilotenfunksprüche für DCS-Missionen verwandeln.">
+<meta name="theme-color" content="#15191c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600;700&family=Share+Tech+Mono&display=swap">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header class="glare">
+  <img class="emblem" src="icon.svg" alt="" width="64" height="64">
+  <div class="brand">
+    <h1>Funkspruch-Studio</h1>
+    <p>Englischen Text eingeben, Pilot wählen, Funkspruch für die DCS-Mission erhalten.</p>
+  </div>
+  <div class="status" id="status" role="status" aria-live="polite">
+    <span class="lamp" id="lamp"></span><span id="statusText">Startet …</span>
+    <div class="bar" id="loadBar" hidden><i id="loadFill"></i></div>
+  </div>
+</header>
+
+<main class="console">
+  <section class="panel compose" aria-labelledby="h-text">
+    <h2 id="h-text">Funkspruch <small>auf Englisch</small></h2>
+    <div class="mfd">
+      <textarea id="text" rows="5" maxlength="1500" spellcheck="false" autocomplete="off"
+        placeholder="Viper 1-2, tally two bandits, nose 20 miles, hot."></textarea>
+      <div class="mfd-foot"><span id="count">0 / 1500</span><span>Strg + Enter = senden</span></div>
+    </div>
+    <p class="spoken" id="spokenWrap" hidden>Gesprochen wird: <q id="spoken"></q></p>
+    <h3>Schnellbausteine</h3>
+    <div class="chips" id="chips"></div>
+  </section>
+
+  <section class="panel setup" aria-labelledby="h-voice">
+    <h2 id="h-voice">Pilot</h2>
+    <div class="seg tabs" id="voiceTabs" role="radiogroup" aria-label="Stimmengruppe"></div>
+    <div class="voices" id="voices" role="radiogroup" aria-label="Stimme"></div>
+    <div class="row">
+      <label for="speed">Sprechtempo <output id="speedOut">1,10×</output></label>
+      <input type="range" id="speed" min="0.8" max="1.4" step="0.05" value="1.1">
+    </div>
+    <button type="button" class="ghost" id="preview">Stimme anhören</button>
+  </section>
+
+  <section class="panel radio" aria-labelledby="h-radio">
+    <h2 id="h-radio">Funkgerät</h2>
+    <div class="seg" id="presets" role="radiogroup" aria-label="Funkqualität"></div>
+    <p class="hint" id="presetHint"></p>
+    <div class="switches">
+      <label class="toggle"><input type="checkbox" id="mask" checked><span></span>Sauerstoffmaske</label>
+      <label class="toggle"><input type="checkbox" id="squelch" checked><span></span>Sendeklick &amp; Rauschende</label>
+      <label class="toggle"><input type="checkbox" id="aviation" checked><span></span>Zahlen wie im Funk («two seven zero»)</label>
+    </div>
+    <div class="row">
+      <label for="cockpit">Cockpitlärm im Mikrofon <output id="cockpitOut">30 %</output></label>
+      <input type="range" id="cockpit" min="0" max="1" step="0.05" value="0.3">
+    </div>
+    <h3>Dateiformat</h3>
+    <div class="seg" id="formats" role="radiogroup" aria-label="Dateiformat"></div>
+    <p class="hint" id="formatHint"></p>
+  </section>
+
+  <section class="tx-wrap">
+    <button type="button" class="tx" id="tx" disabled>
+      <span class="tx-label" id="txLabel">Funkspruch erzeugen</span>
+      <span class="tx-sub" id="txSub">Modell wird geladen</span>
+    </button>
+    <p class="error" id="error" role="alert" hidden></p>
+  </section>
+
+  <section class="panel output" aria-labelledby="h-out">
+    <h2 id="h-out">Empfang</h2>
+    <div class="mfd scope">
+      <canvas id="wave" aria-label="Wellenform des Funkspruchs"></canvas>
+      <p class="empty" id="emptyOut">Noch kein Funkspruch. Text eingeben und auf «Funkspruch erzeugen» drücken.</p>
+    </div>
+    <div class="out-row" id="outRow" hidden>
+      <button type="button" class="round" id="play" aria-label="Abspielen">▶</button>
+      <label class="fname"><span>Dateiname</span><input id="fname" spellcheck="false"></label>
+      <button type="button" class="save" id="save">Speichern</button>
+    </div>
+    <p class="meta" id="meta"></p>
+  </section>
+
+  <section class="panel history" aria-labelledby="h-hist">
+    <h2 id="h-hist">Letzte Funksprüche</h2>
+    <ol id="hist"></ol>
+    <p class="hint" id="histEmpty">Hier erscheinen die Funksprüche dieser Sitzung.</p>
+  </section>
+
+  <section class="panel help">
+    <details>
+      <summary>So kommt der Funkspruch in die DCS-Mission</summary>
+      <ol>
+        <li>Funkspruch erzeugen und mit «Speichern» als <b>OGG</b> ablegen, zum Beispiel neben der Missionsdatei.</li>
+        <li>Im Missionseditor links <b>Trigger</b> öffnen und eine Regel anlegen (z. B. «ONCE» mit einer Bedingung wie «Zeit mehr als» oder «Einheit in Zone»).</li>
+        <li>Als Aktion <b>SOUND TO ALL</b> (oder «SOUND TO COALITION») wählen, bei «Datei» auf «Öffnen» klicken und die OGG-Datei auswählen.</li>
+        <li>Alternativ <b>RADIO TRANSMISSION</b> wählen und eine Funkfrequenz angeben – dann hört man den Spruch nur auf dieser Frequenz.</li>
+        <li>Mission speichern: DCS packt die Datei in die .miz-Datei, sie muss danach nicht mehr daneben liegen.</li>
+      </ol>
+      <p>Klingt es in DCS doppelt «verfunkt», die Funkqualität «Leicht» verwenden.</p>
+    </details>
+    <details>
+      <summary>Technik &amp; Einstellungen</summary>
+      <p>Die Stimmen entstehen vollständig auf diesem Computer mit dem frei lizenzierten Sprachmodell Kokoro-82M (Apache 2.0). Es wird nichts an einen Dienst geschickt, es gibt kein Abo und keine Kosten. Beim ersten Start wird das Modell einmalig geladen (rund 90 MB, mit Grafikkarte rund 330 MB) und danach im Browser gespeichert.</p>
+      <label class="toggle"><input type="checkbox" id="cpuOnly"><span></span>Nur Prozessor verwenden (falls die Stimme mit Grafikkarte verzerrt klingt)</label>
+      <p class="hint" id="deviceInfo"></p>
+    </details>
+  </section>
+</main>
+
+<footer>Eigenständiges Hilfsprogramm für Missionsbauer – nicht mit Eagle Dynamics verbunden. DCS World ist eine Marke von Eagle Dynamics SA.</footer>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

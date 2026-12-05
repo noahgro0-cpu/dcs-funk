@@ -1,0 +1,148 @@
+// node --test tools/test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as encoders from 'wasm-media-encoders';
+import { toSpoken, splitSentences, fileNameFor } from '../js/spoken.js';
+import { renderRadio, joinChunks, PRESETS, SR_OUT, peak, resample } from '../js/radio.js';
+import { encode, encodeWav } from '../js/audio-io.js';
+
+test('aviation numbers are read the way pilots say them', () => {
+  assert.equal(toSpoken('Viper 1-1, fox 2.'), 'Viper one one, fox 2.');
+  assert.equal(toSpoken('heading 270'), 'heading two seven zero');
+  assert.equal(toSpoken('bullseye 090/25'), 'bullseye zero niner zero for 25');
+  assert.equal(toSpoken('BRAA 090, 15, hot'), 'BRAA zero niner zero, 15, hot');
+  assert.equal(toSpoken('angels 20'), 'angels 20');
+  assert.equal(toSpoken('bingo is 4.5'), 'bingo is 4.5');
+  assert.equal(toSpoken('fuel 1,500'), 'fuel 1,500');
+  assert.equal(toSpoken('channel 9'), 'channel niner');
+  assert.equal(toSpoken('2-1-3 ready'), 'two one three ready');
+  assert.equal(toSpoken('heading 270', { aviation: false }), 'heading 270');
+  assert.equal(toSpoken('  “Tally”  ’n  stuff  '), '"Tally" \'n stuff');
+  assert.equal(toSpoken(''), '');
+});
+
+test('sentences are split, long ones at commas, nothing lost', () => {
+  assert.deepEqual(splitSentences('Fox two! Splash one. RTB'), ['Fox two!', 'Splash one.', 'RTB']);
+  assert.deepEqual(splitSentences('line one\nline two'), ['line one', 'line two']);
+  assert.deepEqual(splitSentences(' ... \n !! '), []);
+  const long = Array.from({ length: 40 }, (_, i) => `group ${i} hot`).join(', ') + '.';
+  const parts = splitSentences(long, 120);
+  assert.ok(parts.length > 1 && parts.every((p) => p.length <= 120));
+  assert.equal(parts.join(' ').replace(/\s+/g, ' '), long);
+  const noComma = 'a'.repeat(50) + ' ' + 'b'.repeat(300);
+  assert.ok(splitSentences(noComma, 120).every((p) => p.length <= 120));
+});
+
+test('file names are ASCII without spaces', () => {
+  assert.equal(fileNameFor('Viper 1-2, Fox Two!', 'am_michael', 'ogg'), 'viper_1_2_fox_two_michael.ogg');
+  assert.equal(fileNameFor('Grüezi Äpfel', 'bm_george', 'wav'), 'gruezi_apfel_george.wav');
+  assert.equal(fileNameFor('!!!', '', 'mp3'), 'funkspruch.mp3');
+  assert.match(fileNameFor('x'.repeat(300), 'am_puck', 'ogg'), /^[a-z0-9_]{1,52}\.ogg$/);
+});
+
+// Broadband stand-in for speech: harmonics up to 10 kHz plus noise, with syllable envelope.
+function fakeVoice(sr = 24000, sec = 2, seed = 3) {
+  const n = sr * sec, x = new Float32Array(sr / 5 + n + sr / 5);
+  let s = seed;
+  const r = () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648) * 2 - 1;
+  for (let i = 0; i < n; i++) {
+    const t = i / sr, env = 0.5 + 0.5 * Math.sin(2 * Math.PI * 4 * t);
+    let v = 0;
+    for (let h = 1; h * 120 < 10000; h++) v += Math.sin(2 * Math.PI * 120 * h * t) / h;
+    x[sr / 5 + i] = 0.3 * env * v + 0.05 * r();
+  }
+  return x;
+}
+
+// Summed power of every DFT bin in [lo, hi] Hz (Goertzel, 2048-sample blocks).
+// A whole band, not one bin: single bins can fall between the test harmonics.
+function bandEnergy(x, sr, lo, hi) {
+  const N = 2048;
+  let total = 0;
+  for (let k = Math.ceil((lo * N) / sr); k <= Math.floor((hi * N) / sr); k++) {
+    const c = 2 * Math.cos((2 * Math.PI * k) / N);
+    for (let o = 0; o + N <= x.length; o += N) {
+      let s1 = 0, s2 = 0;
+      for (let i = 0; i < N; i++) { const s0 = x[o + i] + c * s1 - s2; s2 = s1; s1 = s0; }
+      total += s1 * s1 + s2 * s2 - c * s1 * s2;
+    }
+  }
+  return total;
+}
+const db = (a, b) => 10 * Math.log10(a / b);
+
+for (const preset of Object.keys(PRESETS)) {
+  for (const mask of [true, false]) {
+    test(`radio chain "${preset}" mask=${mask}: clean output`, () => {
+      const v = fakeVoice();
+      const out = renderRadio(v, 24000, { preset, mask, squelch: true, cockpit: 0.5, seed: 7 });
+      assert.ok(out.every(Number.isFinite), 'no NaN/Infinity');
+      assert.ok(peak(out) <= 0.8915 && peak(out) > 0.85, `peak ${peak(out)}`);
+      const sec = out.length / SR_OUT;
+      assert.ok(sec > 2 && sec < 2.7, `length ${sec}s`);
+      if (preset !== 'leicht') {
+        // The test signal has 8 dB more energy below 200 Hz than in the speech band.
+        const mid = bandEnergy(out, SR_OUT, 600, 2600);
+        assert.ok(db(mid, bandEnergy(out, SR_OUT, 60, 200)) > 20, 'low end removed');
+        assert.ok(db(mid, bandEnergy(out, SR_OUT, 6000, 11000)) > 25, 'top end removed');
+      }
+      // Same seed, same file: renders are reproducible.
+      const again = renderRadio(v, 24000, { preset, mask, squelch: true, cockpit: 0.5, seed: 7 });
+      assert.deepEqual(again, out);
+    });
+  }
+}
+
+test('squelch tail is present at the end, absent when switched off', () => {
+  const v = fakeVoice();
+  const rms = (x, a, b) => Math.sqrt(x.slice(a, b).reduce((s, y) => s + y * y, 0) / (b - a));
+  const on = renderRadio(v, 24000, { preset: 'standard', squelch: true, seed: 1 });
+  const off = renderRadio(v, 24000, { preset: 'standard', squelch: false, seed: 1 });
+  const lastOn = rms(on, on.length - SR_OUT * 0.2, on.length - SR_OUT * 0.06);
+  const lastOff = rms(off, off.length - SR_OUT * 0.03, off.length);
+  assert.ok(lastOn > 0.05, `tail rms ${lastOn}`);
+  assert.ok(lastOff < 0.02, `no tail rms ${lastOff}`);
+  assert.ok(on.length - off.length > SR_OUT * 0.15);
+});
+
+test('empty speech fails loudly', () => {
+  assert.throws(() => renderRadio(new Float32Array(2400), 24000), /leer/);
+});
+
+test('joinChunks trims and inserts gaps', () => {
+  const a = new Float32Array(2400).fill(0.5), z = new Float32Array(2400);
+  const out = joinChunks([Float32Array.from([...z, ...a, ...z]), a], 24000, 100);
+  assert.ok(Math.abs(out.length - (2400 + 2400 + 2400 + 2 * 600)) < 1300);
+  assert.equal(joinChunks([z], 24000).length, 0);
+});
+
+test('resample keeps duration', () => {
+  const x = new Float32Array(24000);
+  assert.equal(resample(x, 24000, 44100).length, 44100);
+});
+
+test('WAV header: 16-bit PCM mono 44.1 kHz', () => {
+  const w = encodeWav(new Float32Array([0, 1, -1, 2]), 44100);
+  const v = new DataView(w.buffer);
+  assert.equal(String.fromCharCode(...w.slice(0, 4)), 'RIFF');
+  assert.equal(v.getUint16(20, true), 1);
+  assert.equal(v.getUint16(22, true), 1);
+  assert.equal(v.getUint32(24, true), 44100);
+  assert.equal(v.getUint16(34, true), 16);
+  assert.equal(v.getInt16(46, true), 32767);
+  assert.equal(v.getInt16(48, true), -32768);
+  assert.equal(v.getInt16(50, true), 32767, 'clipped, not wrapped');
+});
+
+test('OGG is Vorbis, MP3 has a frame sync', async () => {
+  const out = renderRadio(fakeVoice(), 24000, { seed: 2 });
+  const ogg = await encode('ogg', out, SR_OUT, encoders);
+  assert.equal(String.fromCharCode(...ogg.slice(0, 4)), 'OggS');
+  assert.ok(Buffer.from(ogg.slice(0, 200)).includes(Buffer.from('\x01vorbis', 'latin1')), 'Vorbis id header');
+  assert.ok(ogg.length > 2000 && ogg.length < 200000, `ogg ${ogg.length} bytes`);
+  const mp3 = await encode('mp3', out, SR_OUT, encoders);
+  const b = Buffer.from(mp3);
+  const sync = b.findIndex((x, i) => x === 0xff && (b[i + 1] & 0xe0) === 0xe0);
+  assert.ok(sync >= 0 && sync < 1000, 'MPEG frame sync near start');
+  await assert.rejects(encode('flac', out, SR_OUT, encoders), /Unbekannt/);
+});
