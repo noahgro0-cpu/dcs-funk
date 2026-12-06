@@ -228,8 +228,11 @@ export function matchProfile(x, profileDb = DCS_PROFILE_DB) {
 
 /**
  * voice: Float32Array mono speech at srIn.
- * opts: { preset, mask, squelch, cockpit (0..1), seed }
- * Returns Float32Array mono at SR_OUT, peak at -1 dBFS.
+ * opts: { preset, mask, squelch, cockpit (0..1), seed,
+ *         padStartMs/padEndMs (keyed silence around the words, default speechPadMs ?? 500),
+ *         edgeMs (unkeyed silence at both ends, default 40) }
+ * Returns Float32Array mono at SR_OUT, peak at -1 dBFS, with .speechStart/.speechEnd
+ * (sample positions of the first and last word) so a script can place pauses exactly.
  */
 export function renderRadio(voice, srIn, opts = {}) {
   const P = PRESETS[opts.preset] || PRESETS.standard;
@@ -238,6 +241,10 @@ export function renderRadio(voice, srIn, opts = {}) {
   const withSquelch = (opts.squelch ?? true) && P.squelch > 0;
 
   let v = trimSilence(Float32Array.from(voice), sr);
+  // Where the words begin and end inside v (trimSilence leaves a margin around them).
+  let on = 0, off = v.length - 1;
+  while (on < v.length && Math.abs(v[on]) < 0.004) on++;
+  while (off > on && Math.abs(v[off]) < 0.004) off--;
   if (v.length === 0) throw new Error('Die Sprachausgabe war leer.');
   scaleTo(v, 0.7);
   // The measured DCS curve already contains the in-game colouring; a mask on top would double it.
@@ -246,10 +253,11 @@ export function renderRadio(voice, srIn, opts = {}) {
   const ms = (t) => Math.round((sr * t) / 1000);
   const keyLead = withSquelch ? ms(110) : ms(30);       // carrier open before speech
   const tail = withSquelch ? ms(70 + 200 * P.squelch) : ms(40);
-  const pad = ms(40);
+  const pad = ms(opts.edgeMs ?? 40);
   // Keyed but silent before and after the words, so the first and last word are clear.
-  const speechPad = ms(opts.speechPadMs ?? 500);
-  const keyOn = pad, vStart = keyOn + keyLead + speechPad, keyOff = vStart + v.length + speechPad;
+  const padStart = ms(opts.padStartMs ?? opts.speechPadMs ?? 500), padEnd = ms(opts.padEndMs ?? opts.speechPadMs ?? 500);
+  const keyOn = pad, vStart = keyOn + keyLead + padStart, keyOff = vStart + v.length + padEnd;
+  const mark = (y) => Object.assign(y, { speechStart: Math.round(((vStart + on) * SR_OUT) / sr), speechEnd: Math.round(((vStart + off) * SR_OUT) / sr) });
   const n = keyOff + tail + pad;
   const x = new Float32Array(n);
   x.set(v, vStart);
@@ -267,7 +275,7 @@ export function renderRadio(voice, srIn, opts = {}) {
   if (P.profile) {
     // As heard in the game recordings: no saturation, hiss or fading, only their frequency curve.
     scaleTo(x, 0.8);
-    return scaleTo(matchProfile(resample(x, sr, SR_OUT)), PEAK_OUT);
+    return mark(scaleTo(matchProfile(resample(x, sr, SR_OUT)), PEAK_OUT));
   }
 
   // Mic preamp and transmitter: saturation, then heavy compression.
@@ -317,7 +325,7 @@ export function renderRadio(voice, srIn, opts = {}) {
   bandpass(x, sr, P.lo, P.hi);
   biquad(x, sr, 'peak', 1800, 1, 4);
   scaleTo(x, PEAK_OUT);
-  return scaleTo(resample(x, sr, SR_OUT), PEAK_OUT);
+  return mark(scaleTo(resample(x, sr, SR_OUT), PEAK_OUT));
 }
 
 // Join several synthesised sentences with short breaths in between.

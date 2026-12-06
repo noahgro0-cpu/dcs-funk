@@ -28,14 +28,24 @@
 
 <main class="console">
   <section class="panel compose" aria-labelledby="h-text">
-    <h2 id="h-text">Funkspruch <small>auf Englisch</small></h2>
-    <div class="mfd">
-      <textarea id="text" rows="5" maxlength="1500" spellcheck="false" autocomplete="off"
-        placeholder="Viper 1-2, tally two bandits, nose 20 miles, hot."></textarea>
-      <div class="mfd-foot"><span id="count">0 / 1500</span><span>Strg + Enter = senden</span></div>
+    <h2 id="h-text">Drehbuch <small>auf Englisch</small></h2>
+    <div class="script-bar">
+      <label class="fname"><span>Gespeicherte Drehbücher</span>
+        <select id="scriptSel"><option value="">– neues Drehbuch –</option></select></label>
+      <button type="button" class="small" id="scriptSave">Speichern</button>
+      <button type="button" class="small" id="scriptDel">Löschen</button>
     </div>
-    <p class="spoken" id="spokenWrap" hidden>Gesprochen wird: <q id="spoken"></q></p>
+    <ol class="rows" id="rows" aria-label="Zeilen des Drehbuchs"></ol>
+    <div class="row-add">
+      <button type="button" class="ghost" id="addRow">+ Zeile</button>
+      <button type="button" class="ghost" id="addAudio">+ Audiodatei</button>
+      <input type="file" id="audioFile" accept="audio/*,.ogg,.wav,.mp3" hidden>
+    </div>
+    <p class="hint">Jede Zeile hat eine eigene Stimme. Die rechte Stimmenauswahl gilt für die markierte Zeile.
+      «⏸ Pause» fügt eine Pause im Satz ein, zum Beispiel <code>[1,5 s]</code> – die Zahl lässt sich im Text ändern.</p>
+    <p class="spoken" id="spokenWrap" hidden>Gesprochen wird (markierte Zeile): <q id="spoken"></q></p>
     <h3>Schnellbausteine</h3>
+    <p class="hint">Klick fügt den Baustein in die markierte Zeile ein. ☆ an einer Zeile speichert sie als eigenen Baustein.</p>
     <div class="chips" id="chips"></div>
   </section>
 
@@ -80,7 +90,7 @@
     <h2 id="h-out">Empfang</h2>
     <div class="mfd scope">
       <canvas id="wave" aria-label="Wellenform des Funkspruchs"></canvas>
-      <p class="empty" id="emptyOut">Noch kein Funkspruch. Text eingeben und auf «Funkspruch erzeugen» drücken.</p>
+      <p class="empty" id="emptyOut">Noch kein Funkspruch. Drehbuch schreiben und auf «Funkspruch erzeugen» drücken.</p>
     </div>
     <div class="out-row" id="outRow" hidden>
       <button type="button" class="round" id="play" aria-label="Abspielen">▶</button>
@@ -100,13 +110,27 @@
     <details>
       <summary>So kommt der Funkspruch in die DCS-Mission</summary>
       <ol>
-        <li>Funkspruch erzeugen und mit «Speichern» als <b>OGG</b> ablegen, zum Beispiel neben der Missionsdatei.</li>
+        <li>Drehbuch schreiben, «Funkspruch erzeugen» und mit «Speichern» als <b>OGG</b> ablegen, zum Beispiel neben der Missionsdatei. Alle Zeilen ergeben zusammen eine Tonspur.</li>
         <li>Im Missionseditor links <b>Trigger</b> öffnen und eine Regel anlegen (z. B. «ONCE» mit einer Bedingung wie «Zeit mehr als» oder «Einheit in Zone»).</li>
         <li>Als Aktion <b>SOUND TO ALL</b> (oder «SOUND TO COALITION») wählen, bei «Datei» auf «Öffnen» klicken und die OGG-Datei auswählen.</li>
         <li>Alternativ <b>RADIO TRANSMISSION</b> wählen und eine Funkfrequenz angeben – dann hört man den Spruch nur auf dieser Frequenz.</li>
         <li>Mission speichern: DCS packt die Datei in die .miz-Datei, sie muss danach nicht mehr daneben liegen.</li>
       </ol>
       <p>Klingt es in DCS doppelt «verfunkt», die Funkqualität «Leicht» verwenden.</p>
+    </details>
+    <details>
+      <summary>Aussprache-Liste</summary>
+      <p>Wird ein Name falsch ausgesprochen, hier so eintragen, wie er klingen soll. Gilt für alle Stimmen und ganze Wörter.</p>
+      <div id="pron" class="pron"></div>
+      <button type="button" class="small" id="pronAdd">+ Eintrag</button>
+    </details>
+    <details>
+      <summary>Daten sichern und übertragen</summary>
+      <p>Bausteine, Drehbücher und Aussprache-Liste liegen nur in diesem Browser. Als Datei sichern, um sie auf einen anderen Computer zu übertragen oder vor dem Löschen der Browserdaten zu schützen. Audiodateien in Drehbüchern werden nicht mitgesichert.</p>
+      <button type="button" class="small" id="dataExport">Als Datei sichern</button>
+      <button type="button" class="small" id="dataImport">Datei laden</button>
+      <input type="file" id="dataFile" accept=".json,application/json" hidden>
+      <p class="hint" id="dataInfo" role="status"></p>
     </details>
     <details>
       <summary>Technik &amp; Einstellungen</summary>

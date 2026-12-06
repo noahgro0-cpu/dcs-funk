@@ -6,6 +6,7 @@ import { toSpoken, splitSentences, fileNameFor } from '../js/spoken.js';
 import { renderRadio, joinChunks, PRESETS, SR_OUT, peak, resample, matchProfile } from '../js/radio.js';
 import { DCS_PROFILE_DB } from '../js/dcs-profile.js';
 import { phonemizeSentence, phonemesToIds, isPiper, piperSpeaker } from '../js/piper.js';
+import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, speechRms } from '../js/script.js';
 import { encode, encodeWav } from '../js/audio-io.js';
 
 test('aviation numbers are read the way pilots say them', () => {
@@ -185,4 +186,66 @@ test('DCS profile: output spectrum follows the measured in-game curve', () => {
     const want = db(prof(lo, hi), prof(...ref)), got = db(bandEnergy(out, SR_OUT, lo, hi), bandEnergy(out, SR_OUT, ...ref));
     assert.ok(Math.abs(want - got) < 3, `${lo}-${hi} Hz: profile ${want.toFixed(1)} dB, output ${got.toFixed(1)} dB`);
   }
+});
+
+test('pauses: 0,5 s steps, German comma, clamped', () => {
+  assert.equal(roundPause(1.26), 1.5); assert.equal(roundPause('2,2'), 2); assert.equal(roundPause(-1), 0);
+  assert.equal(roundPause(99), 10); assert.equal(roundPause('x'), 0);
+  assert.equal(formatPause(1.5), '1,5 s'); assert.equal(pauseToken(2), '[2,0 s]');
+});
+
+test('pause tokens split a row; tokens at the edges become lead and tail', () => {
+  assert.deepEqual(parseRow('Texaco, Dodge 5. [1,5 s] Request landing.'),
+    { lead: 0, parts: [{ text: 'Texaco, Dodge 5.', pauseAfter: 1.5 }, { text: 'Request landing.', pauseAfter: 0 }], tail: 0 });
+  assert.deepEqual(parseRow('[1 s]Fox 2![2s][0.5] Splash one. [3 s]'),
+    { lead: 1, parts: [{ text: 'Fox 2!', pauseAfter: 2.5 }, { text: 'Splash one.', pauseAfter: 0 }], tail: 3 });
+  // "[9 s]" must not become "[niner s]" and "1,5" is not a clause comma: tokens leave the text entirely.
+  assert.ok(parseRow('Two, spike 270 [9 s] copy').parts.every((p) => !/[|]/.test(p.text)));
+  assert.deepEqual(parseRow('   '), { lead: 0, parts: [], tail: 0 });
+  assert.deepEqual(parseRow('[2 s]'), { lead: 0, parts: [], tail: 2 });
+});
+
+test('pronunciation list replaces whole words only', () => {
+  const list = [{ from: 'Mozdok', to: 'Moz dock' }, { from: 'IP', to: 'eye pee' }, { from: '', to: 'x' }];
+  assert.equal(applyPronunciation('mozdok tower, IP inbound, SHIP', list), 'Moz dock tower, eye pee inbound, SHIP');
+  assert.equal(applyPronunciation('Nalchik', []), 'Nalchik');
+});
+
+const tone = (sr, sec, amp = 0.5) => Float32Array.from({ length: Math.round(sr * sec) }, (_, i) => amp * Math.sin(2 * Math.PI * 220 * i / sr));
+const silentRuns = (x, sr, thr = 0.01) => { // lengths (s) of quiet stretches between sound
+  const out = []; let q = 0, seen = false;
+  for (const v of x) { if (Math.abs(v) < thr) q++; else { if (seen && q) out.push(q / sr); q = 0; seen = true; } }
+  return out.filter((d) => d > 0.05);
+};
+
+test('inline pause: the silence between the parts is the token length', () => {
+  const sr = 24000, z = new Float32Array(sr / 2);
+  const a = Float32Array.from([...z, ...tone(sr, 0.6), ...z]);
+  const out = joinParts([{ audio: a, pauseAfter: 1.5 }, { audio: a, pauseAfter: 0 }], sr);
+  const gaps = silentRuns(out, sr);
+  assert.equal(gaps.length, 1);
+  assert.ok(Math.abs(gaps[0] - 1.5) < 0.1, `gap ${gaps[0]}`);
+});
+
+test('assemble: pause measured word to word, rows at equal loudness', () => {
+  const sr = 44100, z = new Float32Array(sr * 0.3);
+  const row = (amp) => { const x = Float32Array.from([...z, ...tone(sr, 0.8, amp), ...z]); return { x, speechStart: z.length, speechEnd: z.length + Math.round(sr * 0.8) }; };
+  const out = assemble([{ ...row(0.8), pauseAfter: 2 }, { ...row(0.1), pauseAfter: 0 }], sr);
+  const gaps = silentRuns(out, sr);
+  assert.equal(gaps.length, 1);
+  assert.ok(Math.abs(gaps[0] - 2) < 0.05, `gap ${gaps[0]}`);
+  const first = speechRms(out.subarray(z.length, z.length + sr * 0.8), sr);
+  const second = speechRms(out.subarray(out.length - z.length - sr * 0.8, out.length - z.length), sr);
+  assert.ok(Math.abs(20 * Math.log10(first / second)) < 0.5, 'equal loudness');
+  assert.ok(peak(out) <= 0.8915);
+  assert.equal(assemble([], sr).length, 0);
+});
+
+test('radio render reports where the words are', () => {
+  const v = fakeVoice();
+  const out = renderRadio(v, 24000, { preset: 'dcs', padStartMs: 0, padEndMs: 0, seed: 1 });
+  assert.ok(out.speechStart > 0 && out.speechEnd > out.speechStart && out.speechEnd < out.length);
+  assert.ok(Math.abs((out.speechEnd - out.speechStart) / SR_OUT - 2) < 0.05, 'covers the 2 s of speech');
+  const padded = renderRadio(v, 24000, { preset: 'dcs', seed: 1 });
+  assert.ok(Math.abs((padded.speechStart - out.speechStart) / SR_OUT - 0.5) < 0.01, '0.5 s keyed lead by default');
 });
