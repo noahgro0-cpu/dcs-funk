@@ -6,7 +6,7 @@ import { toSpoken, splitSentences, fileNameFor } from '../js/spoken.js';
 import { renderRadio, joinChunks, PRESETS, SR_OUT, peak, resample, matchProfile } from '../js/radio.js';
 import { DCS_PROFILE_DB } from '../js/dcs-profile.js';
 import { phonemizeSentence, phonemesToIds, isPiper, piperSpeaker } from '../js/piper.js';
-import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, speechRms } from '../js/script.js';
+import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, speechRms, findVars, fillVars } from '../js/script.js';
 import { encode, encodeWav } from '../js/audio-io.js';
 
 test('aviation numbers are read the way pilots say them', () => {
@@ -248,4 +248,11 @@ test('radio render reports where the words are', () => {
   assert.ok(Math.abs((out.speechEnd - out.speechStart) / SR_OUT - 2) < 0.05, 'covers the 2 s of speech');
   const padded = renderRadio(v, 24000, { preset: 'dcs', seed: 1 });
   assert.ok(Math.abs((padded.speechStart - out.speechStart) / SR_OUT - 0.5) < 0.01, '0.5 s keyed lead by default');
+});
+
+test('placeholders: found once, filled case-insensitively, unknown ones stay', () => {
+  assert.deepEqual(findVars(['{Rufname}, {Flugplatz} tower', '{rufname} inbound', 'no vars', '{ Flug Platz }']), ['Rufname', 'Flugplatz', 'Flug Platz']);
+  assert.equal(fillVars('{Flugplatz} tower, {RUFNAME}, request takeoff.', { rufname: 'Dodge 5', Flugplatz: 'Nalchik' }), 'Nalchik tower, Dodge 5, request takeoff.');
+  assert.equal(fillVars('{Rufname} {Unbekannt}', { Rufname: ' ' }), '{Rufname} {Unbekannt}');
+  assert.deepEqual(findVars(['[1,5 s] {}']), []);
 });

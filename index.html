@@ -34,7 +34,9 @@
         <select id="scriptSel"><option value="">– neues Drehbuch –</option></select></label>
       <button type="button" class="small" id="scriptSave">Speichern</button>
       <button type="button" class="small" id="scriptDel">Löschen</button>
+      <button type="button" class="small" id="undo" title="Letzte Änderung am Drehbuch rückgängig machen (Strg+Z ausserhalb der Textfelder)">↶ Rückgängig</button>
     </div>
+    <div class="vars" id="vars" hidden></div>
     <ol class="rows" id="rows" aria-label="Zeilen des Drehbuchs"></ol>
     <div class="row-add">
       <button type="button" class="ghost" id="addRow">+ Zeile</button>
@@ -42,7 +44,8 @@
       <input type="file" id="audioFile" accept="audio/*,.ogg,.wav,.mp3" hidden>
     </div>
     <p class="hint">Jede Zeile hat eine eigene Stimme. Die rechte Stimmenauswahl gilt für die markierte Zeile.
-      «⏸ Pause» fügt eine Pause im Satz ein, zum Beispiel <code>[1,5 s]</code> – die Zahl lässt sich im Text ändern.</p>
+      «⏸ Pause» fügt eine Pause im Satz ein, zum Beispiel <code>[1,5 s]</code> – die Zahl lässt sich im Text ändern.
+      Platzhalter wie <code>{Rufname}</code> werden einmal oben ausgefüllt und gelten für alle Zeilen. ⬇ speichert nur eine Zeile.</p>
     <p class="spoken" id="spokenWrap" hidden>Gesprochen wird (markierte Zeile): <q id="spoken"></q></p>
     <h3>Schnellbausteine</h3>
     <p class="hint">Klick fügt den Baustein in die markierte Zeile ein. ☆ an einer Zeile speichert sie als eigenen Baustein.</p>

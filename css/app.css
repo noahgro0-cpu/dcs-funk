@@ -268,3 +268,6 @@ button.icon.del:hover:not(:disabled) { border-color: var(--warn); color: var(--w
 .pron { display: grid; gap: 6px; margin-bottom: 8px; }
 .pron-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 6px; align-items: center; }
 code { font-family: "Share Tech Mono", monospace; color: var(--phos); }
+.vars { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 0 0 12px; padding: 8px 10px; border: 1px dashed var(--phos-dim); border-radius: 8px; }
+.vars-title { font: 600 15px "Barlow Condensed", sans-serif; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.vars input { width: 10em; }
