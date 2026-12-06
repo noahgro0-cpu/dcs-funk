@@ -1,6 +1,8 @@
 import { toSpoken, splitSentences, fileNameFor } from './spoken.js';
-import { renderRadio, joinChunks, PRESETS, SR_OUT } from './radio.js';
+import { renderRadio, joinChunks, PRESETS, SR_OUT, resample } from './radio.js';
 import { encode, FORMATS } from './audio-io.js';
+import { isPiper } from './piper.js';
+import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, PAUSE_STEP, PAUSE_MAX } from './script.js';
 import * as encoders from '../vendor/wasm-media-encoders.mjs';
 
 // Grades from the Kokoro model card (A best … F worst).
@@ -31,32 +33,65 @@ const VOICES = [
   { id: 'bf_isabella', name: 'Isabella', acc: 'UK', g: 'C', m: 0 },
 ];
 const GOOD = new Set(['A', 'A-', 'B-', 'C+']);
+const voiceById = (id) => VOICES.find((v) => v.id === id);
+// Distinct colours so rows with different speakers are easy to tell apart.
+const ROW_COLOURS = ['#7dffa0', '#f2c230', '#6ec9ff', '#ff9ad5', '#c7a6ff', '#ffb36b'];
 
 const CHIPS = [
   'Viper 1-2, tally two bandits, nose 15 miles, hot.', 'Fox 2!', 'Fox 3!', 'Splash one.', 'Engaged, defending!',
   'Break right, break right!', 'Two, spike 270.', 'Bingo fuel, RTB.', 'Joker fuel.', 'Winchester.', 'Magnum!',
   'Contact, bullseye 090/25, angels 20.', 'Two, visual, on your left.', 'Copy, pushing.', 'Lead, two is RTB.',
 ];
+const MAX_ROW = 600;
 
 const $ = (id) => document.getElementById(id);
 const el = {};
-for (const id of ['status', 'lamp', 'statusText', 'loadBar', 'loadFill', 'text', 'count', 'spokenWrap', 'spoken', 'chips',
+for (const id of ['status', 'lamp', 'statusText', 'loadBar', 'loadFill', 'rows', 'addRow', 'addAudio', 'audioFile',
+  'scriptSel', 'scriptSave', 'scriptDel', 'spokenWrap', 'spoken', 'chips',
   'voiceTabs', 'voices', 'speed', 'speedOut', 'preview', 'presets', 'presetHint', 'mask', 'squelch', 'aviation', 'cockpit',
   'cockpitOut', 'formats', 'formatHint', 'tx', 'txLabel', 'txSub', 'error', 'wave', 'emptyOut', 'outRow', 'play', 'fname',
-  'save', 'meta', 'hist', 'histEmpty', 'cpuOnly', 'deviceInfo']) el[id] = $(id);
+  'save', 'meta', 'hist', 'histEmpty', 'cpuOnly', 'deviceInfo', 'pron', 'pronAdd', 'dataExport', 'dataImport', 'dataFile',
+  'dataInfo']) el[id] = $(id);
 
-// Settings survive restarts; storage may be unavailable, so every access is guarded.
+/* ---------- Storage ---------- */
+// localStorage may be missing or full; a failure is reported once instead of silently losing work.
+let storageWarned = false;
+function store(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch {
+    if (!storageWarned) { storageWarned = true; showError('Speichern im Browser nicht möglich (Speicher voll oder gesperrt). Unter «Daten sichern» eine Sicherungsdatei anlegen.'); }
+    return false;
+  }
+}
+function load(key, fallback) {
+  try { const v = JSON.parse(localStorage.getItem(key) ?? 'null'); return v ?? fallback; } catch { return fallback; }
+}
+
+const uid = () => Math.random().toString(36).slice(2, 10);
 const DEFAULTS = { voice: 'am_michael', male: true, speed: 1.1, preset: 'standard', mask: true, squelch: true,
-  aviation: true, cockpit: 0.3, format: 'ogg', cpuOnly: false, text: '' };
-let S = { ...DEFAULTS };
-try { S = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('funk-settings') || '{}') }; } catch { /* first start */ }
-if (!VOICES.some((v) => v.id === S.voice)) S.voice = DEFAULTS.voice;
+  aviation: true, cockpit: 0.3, format: 'ogg', cpuOnly: false, rows: null, active: 0, script: '' };
+let S = { ...DEFAULTS, ...load('funk-settings', {}) };
+if (!voiceById(S.voice)) S.voice = DEFAULTS.voice;
 if (!PRESETS[S.preset]) S.preset = DEFAULTS.preset;
 if (!FORMATS[S.format]) S.format = DEFAULTS.format;
-const save = () => { try { localStorage.setItem('funk-settings', JSON.stringify(S)); } catch { /* ignore */ } };
+const cleanRow = (r) => r?.kind === 'audio'
+  ? { id: r.id || uid(), kind: 'audio', name: String(r.name || 'Audiodatei'), start: +r.start || 0, end: +r.end || 0, pause: roundPause(r.pause ?? 0.5) }
+  : { id: r?.id || uid(), kind: 'tts', voice: voiceById(r?.voice) ? r.voice : S.voice, text: String(r?.text ?? '').slice(0, MAX_ROW),
+    pause: roundPause(r?.pause ?? 0.5), variant: +r?.variant || 0 };
+// Earlier versions had a single text box: it becomes row 1.
+if (!Array.isArray(S.rows) || !S.rows.length) S.rows = [cleanRow({ voice: S.voice, text: S.text || '' })];
+S.rows = S.rows.map(cleanRow);
+delete S.text;
+S.active = Math.min(Math.max(0, S.active | 0), S.rows.length - 1);
+const save = () => store('funk-settings', S);
+
+let bausteine = load('funk-bausteine', []).filter((b) => typeof b === 'string');
+let drehbuecher = load('funk-drehbuecher', {});
+let aussprache = load('funk-aussprache', []).filter((p) => p && typeof p.from === 'string');
+const audioData = new Map(); // row id -> Float32Array at SR_OUT (imported files stay in memory only)
 
 const fmtNum = (n, d = 1) => n.toLocaleString('de-CH', { minimumFractionDigits: d, maximumFractionDigits: d });
 const fmtMB = (b) => fmtNum(b / 1048576, 0) + ' MB';
+const activeRow = () => S.rows[S.active];
 
 /* ---------- UI rendering ---------- */
 function segment(container, items, current, onPick) {
@@ -71,19 +106,26 @@ function segment(container, items, current, onPick) {
 }
 
 function renderVoices() {
+  const row = activeRow();
+  const current = row?.kind === 'tts' ? row.voice : null;
   segment(el.voiceTabs, [['m', 'Männlich'], ['f', 'Weiblich']], S.male ? 'm' : 'f', (k) => { S.male = k === 'm'; save(); renderVoices(); });
   el.voices.innerHTML = '';
   for (const v of VOICES.filter((x) => !!x.m === S.male)) {
     const b = document.createElement('button');
     b.type = 'button'; b.setAttribute('role', 'radio'); b.className = 'voice';
-    b.setAttribute('aria-checked', String(v.id === S.voice));
+    b.setAttribute('aria-checked', String(v.id === current));
     const name = document.createElement('b'); name.textContent = v.name;
     const info = document.createElement('span');
     info.textContent = v.note || `${v.acc === 'UK' ? 'Britisch' : 'Amerikanisch'} · ${v.g}`;
     info.title = v.note ? 'Stimme aus dem Piper-Modell LibriTTS-R (CC BY 4.0), wird beim ersten Gebrauch geladen (rund 80 MB)' : 'Qualitätsnote laut Modellkarte (A beste … F schlechteste)';
     if (v.rec || GOOD.has(v.g)) { const r = document.createElement('span'); r.className = 'rec'; r.textContent = v.rec || 'empfohlen'; info.append(r); }
     b.append(name, info);
-    b.addEventListener('click', () => { S.voice = v.id; save(); renderVoices(); });
+    b.addEventListener('click', () => {
+      const r = activeRow();
+      S.voice = v.id;
+      if (r?.kind === 'tts') r.voice = v.id;
+      save(); renderVoices(); renderRows();
+    });
     el.voices.append(b);
   }
 }
@@ -101,17 +143,317 @@ function renderRadioSettings() {
   el.formatHint.textContent = FORMATS[S.format].hint;
 }
 
-function renderSpoken() {
-  const t = el.text.value;
-  el.count.textContent = `${t.length} / 1500`;
-  const spoken = toSpoken(t, { aviation: S.aviation });
-  const norm = t.replace(/\s+/g, ' ').trim();
-  el.spoken.textContent = spoken;
-  el.spokenWrap.hidden = !spoken || spoken === norm;
+/* ---------- Script rows ---------- */
+let lastField = null, lastSel = [0, 0]; // where a Baustein goes
+
+function colourFor(voice) {
+  const used = [...new Set(S.rows.filter((r) => r.kind === 'tts').map((r) => r.voice))];
+  return ROW_COLOURS[Math.max(0, used.indexOf(voice)) % ROW_COLOURS.length];
 }
 
+function iconButton(label, title, onClick, extra = '') {
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'icon ' + extra; b.textContent = label; b.title = title; b.setAttribute('aria-label', title);
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+function setActive(i) {
+  if (S.active === i) return;
+  S.active = i; save();
+  el.rows.querySelectorAll('.srow').forEach((li, j) => li.classList.toggle('active', j === i));
+  const r = activeRow();
+  if (r?.kind === 'tts' && voiceById(r.voice)) S.male = !!voiceById(r.voice).m;
+  renderVoices(); renderSpoken();
+}
+
+function moveRow(i, d) {
+  const j = i + d;
+  if (j < 0 || j >= S.rows.length) return;
+  [S.rows[i], S.rows[j]] = [S.rows[j], S.rows[i]];
+  S.active = j; save(); renderRows();
+  el.rows.children[j]?.querySelector(`button[data-move="${d}"]`)?.focus();
+}
+
+function removeRow(i) {
+  const r = S.rows[i];
+  if (r.kind === 'tts' && r.text.trim() && !confirm('Diese Zeile löschen?')) return;
+  S.rows.splice(i, 1);
+  audioData.delete(r.id);
+  if (!S.rows.length) S.rows.push(cleanRow({ voice: S.voice }));
+  S.active = Math.min(S.active, S.rows.length - 1);
+  save(); renderRows(); renderVoices();
+}
+
+function pauseStepper(row) {
+  const wrap = document.createElement('div'); wrap.className = 'stepper';
+  const label = document.createElement('span'); label.textContent = 'Pause danach';
+  const out = document.createElement('output'); out.textContent = formatPause(row.pause);
+  const set = (v) => { row.pause = roundPause(v); out.textContent = formatPause(row.pause); save(); };
+  wrap.append(label,
+    iconButton('–', `Pause danach ${fmtNum(PAUSE_STEP)} s kürzer`, () => set(row.pause - PAUSE_STEP)), out,
+    iconButton('+', `Pause danach ${fmtNum(PAUSE_STEP)} s länger`, () => set(Math.min(PAUSE_MAX, row.pause + PAUSE_STEP))));
+  return wrap;
+}
+
+function renderRows() {
+  el.rows.innerHTML = '';
+  S.rows.forEach((row, i) => {
+    const li = document.createElement('li');
+    li.className = 'srow' + (i === S.active ? ' active' : '');
+    li.addEventListener('focusin', () => setActive(i));
+    li.addEventListener('pointerdown', () => setActive(i));
+    const head = document.createElement('div'); head.className = 'srow-head';
+    const num = document.createElement('span'); num.className = 'num'; num.textContent = String(i + 1);
+    head.append(num);
+
+    if (row.kind === 'tts') {
+      li.style.setProperty('--rc', colourFor(row.voice));
+      const sel = document.createElement('select');
+      sel.setAttribute('aria-label', `Stimme für Zeile ${i + 1}`);
+      for (const v of VOICES) { const o = document.createElement('option'); o.value = v.id; o.textContent = `${v.name}${v.m ? '' : ' (w)'}`; sel.append(o); }
+      sel.value = row.voice;
+      sel.addEventListener('change', () => { row.voice = sel.value; S.voice = sel.value; S.male = !!voiceById(sel.value).m; save(); renderRows(); renderVoices(); });
+      head.append(sel);
+    } else {
+      li.style.setProperty('--rc', '#a3adb0');
+      const t = document.createElement('span'); t.className = 'fileName'; t.textContent = `🎵 ${row.name}`; head.append(t);
+    }
+    const tools = document.createElement('span'); tools.className = 'tools';
+    tools.append(iconButton('▶', `Zeile ${i + 1} probehören`, () => previewRow(i)));
+    if (row.kind === 'tts' && isPiper(row.voice)) {
+      tools.append(iconButton('↻', 'Neue Variante sprechen (Piper betont jedes Mal etwas anders)', () => { row.variant++; save(); previewRow(i); }));
+    }
+    if (row.kind === 'tts') tools.append(iconButton('☆', 'Als Schnellbaustein speichern', () => addBaustein(row.text)));
+    const up = iconButton('↑', 'Nach oben', () => moveRow(i, -1)); up.dataset.move = '-1'; up.disabled = i === 0;
+    const down = iconButton('↓', 'Nach unten', () => moveRow(i, 1)); down.dataset.move = '1'; down.disabled = i === S.rows.length - 1;
+    tools.append(up, down, iconButton('✕', `Zeile ${i + 1} löschen`, () => removeRow(i), 'del'));
+    head.append(tools);
+    li.append(head);
+
+    if (row.kind === 'tts') {
+      const box = document.createElement('div'); box.className = 'mfd';
+      const ta = document.createElement('textarea');
+      ta.rows = 2; ta.maxLength = MAX_ROW; ta.spellcheck = false; ta.autocomplete = 'off'; ta.value = row.text;
+      ta.setAttribute('aria-label', `Text Zeile ${i + 1}`);
+      ta.placeholder = i === 0 ? 'Nalchik tower, Dodge 5, request takeoff.' : 'Nächster Funkspruch …';
+      const count = document.createElement('span');
+      const remember = () => { lastField = ta; lastSel = [ta.selectionStart, ta.selectionEnd]; };
+      ta.addEventListener('input', () => { row.text = ta.value; count.textContent = `${ta.value.length} / ${MAX_ROW}`; save(); renderSpoken(); remember(); });
+      for (const ev of ['keyup', 'click', 'select', 'focus']) ta.addEventListener(ev, remember);
+      ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); transmit(); } });
+      const foot = document.createElement('div'); foot.className = 'mfd-foot';
+      count.textContent = `${row.text.length} / ${MAX_ROW}`;
+      const pb = document.createElement('button'); pb.type = 'button'; pb.className = 'small'; pb.textContent = '⏸ Pause';
+      pb.title = 'Pause an der Cursor-Stelle einfügen (Länge im Text änderbar)';
+      pb.addEventListener('click', () => insertAt(ta, ` ${pauseToken(1)} `));
+      foot.append(pb, count);
+      box.append(ta, foot);
+      li.append(box);
+    } else {
+      li.append(audioControls(row));
+    }
+    li.append(pauseStepper(row));
+    el.rows.append(li);
+  });
+  el.rows.querySelectorAll('.tools button:first-child').forEach((b) => { b.disabled = !ready || busy; });
+  renderSpoken();
+}
+
+function audioControls(row) {
+  const wrap = document.createElement('div'); wrap.className = 'audio-ctl';
+  const data = audioData.get(row.id);
+  if (!data) {
+    const p = document.createElement('p'); p.className = 'hint';
+    p.textContent = 'Die Audiodatei ist nach dem Neuladen nicht mehr im Speicher.';
+    wrap.append(p, Object.assign(document.createElement('button'), {
+      type: 'button', className: 'small', textContent: 'Datei neu wählen', onclick: () => pickAudio(row),
+    }));
+    return wrap;
+  }
+  const dur = data.length / SR_OUT;
+  if (!row.end || row.end > dur) row.end = +dur.toFixed(1);
+  const num = (label, key) => {
+    const l = document.createElement('label'); l.className = 'num-in';
+    const span = document.createElement('span'); span.textContent = label;
+    const inp = document.createElement('input'); inp.type = 'number'; inp.min = 0; inp.max = dur.toFixed(1); inp.step = 0.1; inp.value = row[key];
+    inp.addEventListener('change', () => {
+      let v = Math.min(dur, Math.max(0, +inp.value || 0));
+      if (key === 'start') v = Math.min(v, row.end - 0.1); else v = Math.max(v, row.start + 0.1);
+      row[key] = +v.toFixed(1); inp.value = row[key]; save();
+    });
+    l.append(span, inp, document.createTextNode(' s'));
+    return l;
+  };
+  const info = document.createElement('span'); info.className = 'hint'; info.textContent = `Länge ${fmtNum(dur)} s · wird ohne Funkeffekt übernommen`;
+  wrap.append(num('Anfang', 'start'), num('Ende', 'end'), info);
+  return wrap;
+}
+
+function insertAt(ta, text, sel = [ta.selectionStart ?? ta.value.length, ta.selectionEnd ?? ta.value.length]) {
+  const [s, e] = sel;
+  const before = ta.value.slice(0, s), sep = before && !/\s$/.test(before) && !/^\s/.test(text) ? ' ' : '';
+  ta.value = (before + sep + text + ta.value.slice(e)).slice(0, MAX_ROW);
+  const pos = Math.min(ta.value.length, (before + sep + text).length);
+  ta.focus(); ta.setSelectionRange(pos, pos);
+  ta.dispatchEvent(new Event('input'));
+}
+
+function addRow(row) {
+  S.rows.splice(S.active + 1, 0, row);
+  S.active += 1; save(); renderRows(); renderVoices();
+  el.rows.children[S.active]?.querySelector('textarea, button')?.focus();
+}
+
+function renderSpoken() {
+  const r = activeRow();
+  if (!r || r.kind !== 'tts') { el.spokenWrap.hidden = true; return; }
+  const { lead, parts, tail } = parseRow(r.text);
+  const pause = (s) => (s ? ` ⏸${formatPause(s)} ` : '');
+  const spoken = pause(lead) + parts.map((p) => toSpoken(applyPronunciation(p.text, aussprache), { aviation: S.aviation }) + pause(p.pauseAfter)).join('') + pause(tail);
+  el.spoken.textContent = spoken.trim();
+  el.spokenWrap.hidden = !spoken.trim() || spoken.trim() === r.text.replace(/\s+/g, ' ').trim();
+}
+
+/* ---------- Bausteine ---------- */
+function renderChips() {
+  el.chips.innerHTML = '';
+  const add = (text, own) => {
+    const wrap = document.createElement('span'); wrap.className = 'chip' + (own ? ' own' : '');
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.title = 'In die markierte Zeile einfügen';
+    b.addEventListener('mousedown', (e) => e.preventDefault()); // keep the cursor in the text field
+    b.addEventListener('click', () => insertBaustein(text));
+    wrap.append(b);
+    if (own) wrap.append(iconButton('✕', `Baustein «${text}» löschen`, () => { bausteine = bausteine.filter((x) => x !== text); store('funk-bausteine', bausteine); renderChips(); }, 'del'));
+    el.chips.append(wrap);
+  };
+  bausteine.forEach((t) => add(t, true));
+  CHIPS.filter((c) => !bausteine.includes(c)).forEach((t) => add(t, false));
+}
+
+function insertBaustein(text) {
+  let r = activeRow();
+  if (r?.kind !== 'tts') { addRow(cleanRow({ voice: S.voice })); r = activeRow(); }
+  const ta = el.rows.children[S.active]?.querySelector('textarea');
+  if (!ta) return;
+  insertAt(ta, text, lastField === ta ? lastSel : [ta.value.length, ta.value.length]);
+}
+
+function addBaustein(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return showError('Die Zeile ist leer – nichts zu speichern.');
+  if (!bausteine.includes(t)) { bausteine.unshift(t); store('funk-bausteine', bausteine); }
+  showError(''); renderChips();
+  el.chips.querySelector('.chip.own button')?.focus();
+}
+
+/* ---------- Drehbücher ---------- */
+const storableRows = () => S.rows.map((r) => (r.kind === 'audio' ? { kind: 'audio', name: r.name, start: r.start, end: r.end, pause: r.pause } : { ...r }));
+
+function renderScripts() {
+  el.scriptSel.innerHTML = '';
+  const blank = document.createElement('option'); blank.value = ''; blank.textContent = '– neues Drehbuch –'; el.scriptSel.append(blank);
+  for (const name of Object.keys(drehbuecher).sort((a, b) => a.localeCompare(b, 'de'))) {
+    const o = document.createElement('option'); o.value = name; o.textContent = name; el.scriptSel.append(o);
+  }
+  el.scriptSel.value = drehbuecher[S.script] ? S.script : '';
+  el.scriptDel.disabled = !drehbuecher[S.script];
+}
+
+el.scriptSel.addEventListener('change', () => {
+  const name = el.scriptSel.value;
+  if (!name) { S.script = ''; S.rows = [cleanRow({ voice: S.voice })]; S.active = 0; }
+  else { S.script = name; S.rows = (drehbuecher[name] || []).map(cleanRow); if (!S.rows.length) S.rows = [cleanRow({})]; S.active = 0; }
+  save(); renderScripts(); renderRows(); renderVoices();
+});
+el.scriptSave.addEventListener('click', () => {
+  const name = (prompt('Name des Drehbuchs:', S.script || '') || '').trim().slice(0, 60);
+  if (!name) return;
+  if (drehbuecher[name] && name !== S.script && !confirm(`«${name}» gibt es schon. Überschreiben?`)) return;
+  drehbuecher[name] = storableRows(); S.script = name;
+  if (store('funk-drehbuecher', drehbuecher)) save();
+  renderScripts();
+});
+el.scriptDel.addEventListener('click', () => {
+  if (!drehbuecher[S.script] || !confirm(`Drehbuch «${S.script}» löschen? Die Zeilen bleiben im Editor.`)) return;
+  delete drehbuecher[S.script]; S.script = '';
+  store('funk-drehbuecher', drehbuecher); save(); renderScripts();
+});
+
+/* ---------- Aussprache ---------- */
+function renderPron() {
+  el.pron.innerHTML = '';
+  aussprache.forEach((p, i) => {
+    const row = document.createElement('div'); row.className = 'pron-row';
+    const mk = (key, ph, label) => {
+      const inp = document.createElement('input'); inp.value = p[key]; inp.placeholder = ph; inp.setAttribute('aria-label', label); inp.spellcheck = false;
+      inp.addEventListener('input', () => { p[key] = inp.value; store('funk-aussprache', aussprache); renderSpoken(); });
+      return inp;
+    };
+    const arrow = document.createElement('span'); arrow.textContent = '→';
+    row.append(mk('from', 'Mozdok', 'Geschriebenes Wort'), arrow, mk('to', 'Moz dock', 'So soll es klingen'),
+      iconButton('✕', 'Eintrag löschen', () => { aussprache.splice(i, 1); store('funk-aussprache', aussprache); renderPron(); renderSpoken(); }, 'del'));
+    el.pron.append(row);
+  });
+}
+el.pronAdd.addEventListener('click', () => { aussprache.push({ from: '', to: '' }); renderPron(); el.pron.querySelector('.pron-row:last-child input')?.focus(); });
+
+/* ---------- Backup file ---------- */
+el.dataExport.addEventListener('click', () => {
+  const data = { app: 'funkspruch-studio', version: 1, bausteine, drehbuecher, aussprache };
+  const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'funkspruch-studio-daten.json';
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  el.dataInfo.textContent = `Gesichert: ${bausteine.length} Bausteine, ${Object.keys(drehbuecher).length} Drehbücher, ${aussprache.length} Aussprache-Einträge.`;
+});
+el.dataImport.addEventListener('click', () => el.dataFile.click());
+el.dataFile.addEventListener('change', async () => {
+  const f = el.dataFile.files[0]; el.dataFile.value = '';
+  if (!f) return;
+  try {
+    if (f.size > 5e6) throw new Error('Datei zu gross');
+    const d = JSON.parse(await f.text());
+    if (d?.app !== 'funkspruch-studio') throw new Error('keine Sicherungsdatei des Funkspruch-Studios');
+    const nb = (Array.isArray(d.bausteine) ? d.bausteine : []).filter((b) => typeof b === 'string' && b.trim()).map((b) => b.slice(0, MAX_ROW));
+    bausteine = [...new Set([...bausteine, ...nb])];
+    for (const [name, rows] of Object.entries(d.drehbuecher || {})) if (Array.isArray(rows)) drehbuecher[String(name).slice(0, 60)] = rows.map(cleanRow).map((r) => (r.kind === 'audio' ? { ...r, id: undefined } : r));
+    for (const p of Array.isArray(d.aussprache) ? d.aussprache : []) {
+      if (typeof p?.from !== 'string' || typeof p?.to !== 'string') continue;
+      const hit = aussprache.find((x) => x.from.toLowerCase() === p.from.toLowerCase());
+      if (hit) hit.to = p.to; else aussprache.push({ from: p.from, to: p.to });
+    }
+    store('funk-bausteine', bausteine); store('funk-drehbuecher', drehbuecher); store('funk-aussprache', aussprache);
+    renderChips(); renderScripts(); renderPron(); renderSpoken();
+    el.dataInfo.textContent = `Geladen: ${nb.length} Bausteine, ${Object.keys(d.drehbuecher || {}).length} Drehbücher, ${(d.aussprache || []).length} Aussprache-Einträge.`;
+  } catch (e) { el.dataInfo.textContent = `Laden fehlgeschlagen: ${e.message}`; }
+});
+
+/* ---------- Audio import ---------- */
+let pendingAudioRow = null;
+function pickAudio(row) { pendingAudioRow = row; el.audioFile.click(); }
+el.addAudio.addEventListener('click', () => pickAudio(null));
+el.audioFile.addEventListener('change', async () => {
+  const f = el.audioFile.files[0]; el.audioFile.value = '';
+  if (!f) return;
+  try {
+    if (f.size > 100e6) throw new Error('Datei grösser als 100 MB');
+    const ctx = new OfflineAudioContext(1, 1, SR_OUT);
+    const buf = await ctx.decodeAudioData(await f.arrayBuffer());
+    const mono = new Float32Array(buf.length);
+    for (let c = 0; c < buf.numberOfChannels; c++) { const d = buf.getChannelData(c); for (let i = 0; i < d.length; i++) mono[i] += d[i] / buf.numberOfChannels; }
+    const x = buf.sampleRate === SR_OUT ? mono : resample(mono, buf.sampleRate, SR_OUT);
+    let row = pendingAudioRow;
+    if (!row) { row = cleanRow({ kind: 'audio', name: f.name, pause: 0.5 }); addRow(row); }
+    row.name = f.name; row.start = 0; row.end = +(x.length / SR_OUT).toFixed(1);
+    audioData.set(row.id, x); save(); renderRows();
+    showError('');
+  } catch (e) {
+    showError(`Audiodatei konnte nicht gelesen werden: ${e.message || e}. Unterstützt werden WAV, OGG und MP3.`);
+  } finally { pendingAudioRow = null; }
+});
+
+/* ---------- Controls ---------- */
 function initControls() {
-  el.text.value = S.text;
   el.speed.value = S.speed; el.cockpit.value = S.cockpit;
   el.mask.checked = S.mask; el.squelch.checked = S.squelch; el.aviation.checked = S.aviation; el.cpuOnly.checked = S.cpuOnly;
   const showRanges = () => {
@@ -123,23 +465,11 @@ function initControls() {
   el.cockpit.addEventListener('input', () => { S.cockpit = +el.cockpit.value; showRanges(); save(); });
   for (const k of ['mask', 'squelch', 'aviation']) el[k].addEventListener('change', () => { S[k] = el[k].checked; save(); renderSpoken(); });
   el.cpuOnly.addEventListener('change', () => { S.cpuOnly = el.cpuOnly.checked; save(); el.deviceInfo.textContent = 'Wird beim nächsten Start der App wirksam.'; });
-  el.text.addEventListener('input', () => { S.text = el.text.value; save(); renderSpoken(); });
-  el.text.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); transmit(); } });
-
-  for (const c of CHIPS) {
-    const b = document.createElement('button');
-    b.type = 'button'; b.textContent = c;
-    b.addEventListener('click', () => {
-      const t = el.text, s = t.selectionStart ?? t.value.length, e = t.selectionEnd ?? s;
-      const before = t.value.slice(0, s), sep = before && !/\s$/.test(before) ? ' ' : '';
-      t.value = before + sep + c + t.value.slice(e);
-      const pos = (before + sep + c).length;
-      t.focus(); t.setSelectionRange(pos, pos);
-      t.dispatchEvent(new Event('input'));
-    });
-    el.chips.append(b);
-  }
-  renderVoices(); renderRadioSettings(); renderSpoken();
+  el.addRow.addEventListener('click', () => {
+    const prev = activeRow();
+    addRow(cleanRow({ voice: prev?.kind === 'tts' ? prev.voice : S.voice }));
+  });
+  renderRows(); renderVoices(); renderRadioSettings(); renderChips(); renderScripts(); renderPron();
 }
 
 /* ---------- Speech engine (worker) ---------- */
@@ -188,8 +518,24 @@ function speak(sentences, voice, speed, onStep) {
   });
 }
 
-/* ---------- Transmit ---------- */
-let current = null; // { blob, url, samples, name }
+// Spoken sentences are kept, so changing one row does not re-speak the others.
+const ttsCache = new Map();
+async function speakCached(sentences, voice, variant, onStep) {
+  // Piper 182 was chosen at its natural pace; the default 1,10× of the slider maps to that.
+  const speed = isPiper(voice) ? S.speed / 1.1 : S.speed;
+  const key = (s) => `${voice}|${speed}|${variant}|${s}`;
+  const missing = [...new Set(sentences.filter((s) => !ttsCache.has(key(s))))];
+  if (missing.length) {
+    const res = await speak(missing, voice, speed, onStep);
+    missing.forEach((s, i) => ttsCache.set(key(s), { audio: res.chunks[i], sr: res.sr }));
+    while (ttsCache.size > 400) ttsCache.delete(ttsCache.keys().next().value);
+  }
+  const got = sentences.map((s) => ttsCache.get(key(s)));
+  return { chunks: got.map((g) => g.audio), sr: got[0].sr };
+}
+
+/* ---------- Rendering ---------- */
+let current = null; // { blob, url, samples, name, ... }
 const history = [];
 
 function showError(msg) {
@@ -200,52 +546,94 @@ function showError(msg) {
 function updateTx(sub) {
   el.tx.disabled = !ready || busy;
   el.preview.disabled = !ready || busy;
+  el.rows.querySelectorAll('.tools button:first-child').forEach((b) => { b.disabled = !ready || busy; });
   el.txSub.textContent = sub || (!ready ? 'Modell wird geladen' : 'Strg + Enter');
 }
 
-async function produce(text, { addToHistory }) {
-  const sentences = splitSentences(toSpoken(text, { aviation: S.aviation }));
-  if (!sentences.length) throw new Error('Bitte zuerst einen englischen Funkspruch eingeben.');
-  const voice = S.voice, format = S.format, opts = { preset: S.preset, mask: S.mask, squelch: S.squelch, cockpit: S.cockpit };
-  const res = await speak(sentences, voice, S.speed, (m) => updateTx(m.loading ? 'Lade Piper-Stimme (einmalig, rund 80 MB) …'
-    : m.count > 1 ? `Spreche Satz ${m.done + 1} von ${m.count} …` : 'Spreche …'));
+const speakable = (r) => r.kind === 'audio' ? audioData.has(r.id) : parseRow(r.text).parts.length > 0;
+
+// One row -> { x, speechStart, speechEnd, lead, pauseAfter } at SR_OUT.
+async function renderRow(row, { first, last, label }) {
+  if (row.kind === 'audio') {
+    const data = audioData.get(row.id);
+    const x = data.slice(Math.round(row.start * SR_OUT), Math.round((row.end || data.length / SR_OUT) * SR_OUT));
+    let a = 0, b = x.length - 1;
+    while (a < x.length && Math.abs(x[a]) < 0.01) a++;
+    while (b > a && Math.abs(x[b]) < 0.01) b--;
+    return { x, speechStart: a, speechEnd: b, lead: 0, pauseAfter: row.pause };
+  }
+  const { lead, parts, tail } = parseRow(row.text);
+  const voiced = [];
+  let sr = 24000;
+  for (const p of parts) {
+    const sentences = splitSentences(toSpoken(applyPronunciation(p.text, aussprache), { aviation: S.aviation }));
+    if (!sentences.length) continue;
+    const res = await speakCached(sentences, row.voice, row.variant, (m) => updateTx(m.loading ? 'Lade Piper-Stimme (einmalig, rund 80 MB) …' : label));
+    sr = res.sr;
+    voiced.push({ audio: joinChunks(res.chunks, sr), pauseAfter: p.pauseAfter });
+  }
   updateTx('Funkeffekt …');
   await new Promise((r) => setTimeout(r)); // let the label paint before the DSP blocks
-  const samples = renderRadio(joinChunks(res.chunks, res.sr), res.sr, { ...opts, seed: (Math.random() * 2 ** 32) >>> 0 });
+  const opts = { preset: S.preset, mask: S.mask, squelch: S.squelch, cockpit: S.cockpit, seed: (Math.random() * 2 ** 32) >>> 0,
+    padStartMs: first ? 500 : 0, padEndMs: last ? 500 : 0 };
+  const x = renderRadio(joinParts(voiced, sr), sr, opts);
+  return { x, speechStart: x.speechStart, speechEnd: x.speechEnd, lead, pauseAfter: row.pause + tail };
+}
+
+async function produce(rows, { addToHistory, name }) {
+  const list = rows.filter(speakable);
+  if (!list.length) throw new Error('Bitte zuerst einen englischen Funkspruch ins Drehbuch schreiben.');
+  const rendered = [];
+  for (let i = 0; i < list.length; i++) {
+    const label = list.length > 1 ? `Spreche Zeile ${i + 1} von ${list.length} …` : 'Spreche …';
+    updateTx(label);
+    rendered.push(await renderRow(list[i], { first: i === 0, last: i === list.length - 1, label }));
+  }
+  const samples = assemble(rendered, SR_OUT);
   updateTx('Kodiere Datei …');
+  const format = S.format;
   const bytes = await encode(format, samples, SR_OUT, encoders);
   const blob = new Blob([bytes], { type: FORMATS[format].mime });
-  const clip = { blob, url: URL.createObjectURL(blob), samples, text, voice, preset: opts.preset,
-    format, name: fileNameFor(text, voice, format) };
+  const ttsRows = list.filter((r) => r.kind === 'tts');
+  const voices = [...new Set(ttsRows.map((r) => r.voice))];
+  const voiceLabel = voices.length === 1 ? voiceById(voices[0])?.name : voices.length ? `${voices.length} Stimmen` : 'Audiodatei';
+  const text = list.map((r) => (r.kind === 'tts' ? r.text.replace(/\s+/g, ' ').trim() : `[${r.name}]`)).join(' / ');
+  const firstText = ttsRows[0]?.text.replace(/\[[^\]]*\]/g, ' ') || 'funkspruch';
+  const fileName = name ? cleanName(name, format) : fileNameFor(firstText, voices.length === 1 ? voices[0] : '', format);
+  const clip = { blob, url: URL.createObjectURL(blob), samples, text, voiceLabel, preset: S.preset, format, name: fileName };
   if (addToHistory) addHistory(clip);
   return clip;
 }
 
-async function transmit() {
+async function run(job) {
   if (busy || !ready) return;
-  showError('');
-  busy = true; updateTx('Spreche …');
-  try {
-    const clip = await produce(el.text.value, { addToHistory: true });
-    showClip(clip);
+  showError(''); busy = true; updateTx('Spreche …');
+  try { await job(); } catch (e) { showError(e.message); } finally { busy = false; updateTx(); }
+}
+
+function transmit() {
+  return run(async () => {
+    const clip = await produce(S.rows, { addToHistory: true, name: S.script });
+    showClip(clip); play(clip);
+  });
+}
+
+function previewRow(i) {
+  return run(async () => {
+    const clip = await produce([S.rows[i]], { addToHistory: false });
     play(clip);
-  } catch (e) {
-    showError(e.message);
-  } finally {
-    busy = false; updateTx();
-  }
+    setTimeout(() => URL.revokeObjectURL(clip.url), 60000);
+  });
 }
 
 el.tx.addEventListener('click', transmit);
-el.preview.addEventListener('click', async () => {
-  if (busy || !ready) return;
-  showError(''); busy = true; updateTx('Stimmprobe …');
-  try {
-    const clip = await produce('Viper 1-1, radio check, how copy?', { addToHistory: false });
-    play(clip);
-    setTimeout(() => URL.revokeObjectURL(clip.url), 60000);
-  } catch (e) { showError(e.message); } finally { busy = false; updateTx(); }
-});
+el.preview.addEventListener('click', () => run(async () => {
+  const r = activeRow();
+  const voice = r?.kind === 'tts' ? r.voice : S.voice;
+  const clip = await produce([cleanRow({ voice, text: 'Viper 1-1, radio check, how copy?' })], { addToHistory: false });
+  play(clip);
+  setTimeout(() => URL.revokeObjectURL(clip.url), 60000);
+}));
 
 /* ---------- Output, playback, saving ---------- */
 const audio = new Audio();
@@ -268,8 +656,7 @@ function showClip(clip) {
   current = clip;
   el.emptyOut.hidden = true; el.outRow.hidden = false;
   el.fname.value = clip.name;
-  const p = PRESETS[clip.preset].label, v = VOICES.find((x) => x.id === clip.voice)?.name;
-  el.meta.textContent = `${fmtNum(clip.samples.length / SR_OUT)} s · ${FORMATS[clip.format].label} · ${fmtNum(clip.blob.size / 1024, 0)} KB · ${v} · ${p}`;
+  el.meta.textContent = `${fmtNum(clip.samples.length / SR_OUT)} s · ${FORMATS[clip.format].label} · ${fmtNum(clip.blob.size / 1024, 0)} KB · ${clip.voiceLabel} · ${PRESETS[clip.preset].label}`;
   drawWave();
 }
 
@@ -332,7 +719,7 @@ function renderHistory() {
     const t = document.createElement('div');
     const tt = document.createElement('span'); tt.className = 't'; tt.textContent = clip.text; tt.title = clip.text; tt.style.display = 'block';
     const m = document.createElement('span'); m.className = 'm';
-    m.textContent = `${VOICES.find((x) => x.id === clip.voice)?.name} · ${PRESETS[clip.preset].label} · ${fmtNum(clip.samples.length / SR_OUT)} s · ${FORMATS[clip.format].label}`;
+    m.textContent = `${clip.voiceLabel} · ${PRESETS[clip.preset].label} · ${fmtNum(clip.samples.length / SR_OUT)} s · ${FORMATS[clip.format].label}`;
     t.append(tt, m);
     const d = document.createElement('button'); d.type = 'button'; d.className = 'dl'; d.textContent = 'Speichern';
     d.addEventListener('click', () => saveClip(clip, clip.name).catch((e) => showError(`Speichern fehlgeschlagen: ${e.message}`)));
@@ -346,6 +733,7 @@ initControls();
 renderHistory();
 drawWave();
 updateTx();
+save();
 setStatus('Lade Sprachmodell …');
 worker.postMessage({ type: 'load', backend: S.cpuOnly ? 'wasm' : 'auto', voices: VOICES.filter((v) => !v.note).map((v) => v.id) });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

@@ -3,6 +3,15 @@
 Verwandelt englischen Text in realistische Pilotenfunksprüche (OGG, WAV oder MP3) für DCS-World-Missionen.
 Läuft komplett im Browser: kein Abo, kein API-Schlüssel, keine Kosten, nach dem ersten Laden auch offline.
 
+## Bedienung
+
+- **Drehbuch:** beliebig viele Zeilen, jede mit eigener Stimme. «Funkspruch erzeugen» macht daraus **eine** Tonspur.
+- **Pausen:** «Pause danach» je Zeile in 0,5-s-Schritten (0–10 s); im Text eine Pause mit `[1,5 s]` (Knopf «⏸ Pause»).
+  Gemessen wird von Wort zu Wort; alle Zeilen werden auf gleiche Sprachlautstärke gebracht (`js/script.js`).
+- **Schnellbausteine:** ☆ speichert eine Zeile als Baustein; Klick fügt ihn in die markierte Zeile ein, mit jeder Stimme nutzbar.
+- **Audiodatei als Zeile:** vorhandene WAV/OGG/MP3 einfügen und zuschneiden (ohne Funkeffekt, bleibt nur bis zum Neuladen im Speicher).
+- **Drehbücher, Aussprache-Liste, Datensicherung:** gespeichert im Browser (localStorage); «Daten sichern» schreibt alles in eine JSON-Datei zum Übertragen.
+
 ## Wie es funktioniert
 
 1. **Sprache:** [Kokoro-82M](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX) (Apache 2.0) über `kokoro-js` im Browser.
