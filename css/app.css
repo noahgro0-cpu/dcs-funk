@@ -215,3 +215,7 @@ footer { max-width: 1240px; margin: 0 auto; padding: 0 max(4vw, 16px) 28px; colo
   textarea { font-size: 18px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Effects that the chosen radio preset does not use */
+.off { opacity: 0.45; }
+.off input { cursor: not-allowed; }

@@ -2,6 +2,8 @@
 // Pure JS on Float32Arrays (no Web Audio) so the same code runs in the
 // browser and in the Node tests, and the output is reproducible by seed.
 
+import { DCS_PROFILE_DB } from './dcs-profile.js';
+
 export const SR_OUT = 44100;
 const PEAK_OUT = 0.891; // -1 dBFS
 
@@ -14,6 +16,8 @@ export const PRESETS = {
               lo: 480, hi: 2500, drive: 4.6, hiss: 0.070, fade: 0.55, crackle: 1.2, squelch: 0.45, click: 1 },
   leicht:   { label: 'Leicht',   hint: 'Nur Klangfärbung – falls DCS selbst Funk-Effekte hinzufügt',
               lo: 220, hi: 4800, drive: 1.4, hiss: 0,     fade: 0,    crackle: 0,   squelch: 0,    click: 0 },
+  dcs:      { label: 'DCS',      hint: 'Klang der Pilotenstimme im Spiel, aus Originalaufnahmen gemessen – ohne Maske, Sendeklick und Cockpitlärm',
+              profile: true, drive: 0, hiss: 0, fade: 0, crackle: 0, squelch: 0, click: 0 },
 };
 
 export function rng(seed) {
@@ -130,6 +134,98 @@ export function resample(x, srIn, srOut) {
   return out;
 }
 
+// In-place radix-2 FFT (n a power of two).
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const a = (-2 * Math.PI) / len, wr0 = Math.cos(a), wi0 = Math.sin(a);
+    for (let i = 0; i < n; i += len) {
+      let wr = 1, wi = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const u = i + k, v = u + len / 2;
+        const vr = re[v] * wr - im[v] * wi, vi = re[v] * wi + im[v] * wr;
+        re[v] = re[u] - vr; im[v] = im[u] - vi; re[u] += vr; im[u] += vi;
+        [wr, wi] = [wr * wr0 - wi * wi0, wr * wi0 + wi * wr0];
+      }
+    }
+  }
+}
+
+// Long-term spectrum (power per bin) of the louder 70 % of frames, i.e. speech, not pauses.
+function ltas(x, N, hop, win) {
+  const frames = [];
+  for (let s = 0; s + N <= x.length; s += hop) {
+    const re = new Float64Array(N), im = new Float64Array(N);
+    let e = 0;
+    for (let i = 0; i < N; i++) { re[i] = x[s + i] * win[i]; e += re[i] * re[i]; }
+    fft(re, im);
+    const p = new Float64Array(N / 2 + 1);
+    for (let k = 0; k <= N / 2; k++) p[k] = re[k] * re[k] + im[k] * im[k];
+    frames.push([e, p]);
+  }
+  const keep = frames.sort((a, b) => b[0] - a[0]).slice(0, Math.max(1, Math.ceil(frames.length * 0.7)));
+  const out = new Float64Array(N / 2 + 1).fill(1e-12);
+  for (const [, p] of keep) for (let k = 0; k <= N / 2; k++) out[k] += p[k];
+  return out;
+}
+
+// Average over ±1/12 octave around each bin.
+function smoothOct(p, frac = 6) {
+  const out = new Float64Array(p.length);
+  const half = 2 ** (1 / (2 * frac));
+  for (let k = 0; k < p.length; k++) {
+    const lo = Math.ceil(k / half), hi = Math.min(p.length - 1, Math.floor(k * half));
+    let s = 0, c = 0;
+    for (let j = lo; j <= hi; j++) { s += p[j]; c++; }
+    out[k] = c ? s / c : p[k];
+  }
+  return out;
+}
+
+/**
+ * Equalise speech so its average spectrum matches the measured DCS pilot voice
+ * (DCS_PROFILE_DB, 2048-point FFT at 44.1 kHz). x must be at 44.1 kHz.
+ */
+export function matchProfile(x, profileDb = DCS_PROFILE_DB) {
+  const N = 2048, hop = 512, sr = SR_OUT, bins = N / 2 + 1, binHz = sr / N;
+  if (x.length < N) return x.slice();
+  const win = Float64Array.from({ length: N }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N));
+  const src = smoothOct(ltas(x, N, hop, win));
+  const tgt = profileDb.map((d) => 10 ** (d / 10));
+  let ss = 0, ts = 0;
+  for (let k = 0; k < bins; k++) { ss += src[k]; ts += tgt[k]; }
+  const gain = new Float64Array(bins);
+  let gmax = 0;
+  for (let k = 0; k < bins; k++) {
+    gain[k] = Math.sqrt((tgt[k] / ts) / (src[k] / ss));
+    const hz = k * binHz;
+    if (hz >= 200 && hz <= 5000 && gain[k] > gmax) gmax = gain[k];
+  }
+  // Normalise in the speech band only; outside it both spectra are near zero and the ratio is noise.
+  for (let k = 0; k < bins; k++) gain[k] = Math.min(1, Math.max(1e-3, gain[k] / gmax));
+
+  // Overlap-add with Hann analysis and synthesis windows, normalised by the summed window².
+  const pad = N, y = new Float64Array(x.length + 2 * pad), norm = new Float64Array(x.length + 2 * pad);
+  const xp = new Float64Array(x.length + 2 * pad); xp.set(x, pad);
+  for (let s = 0; s + N <= xp.length; s += hop) {
+    const re = new Float64Array(N), im = new Float64Array(N);
+    for (let i = 0; i < N; i++) re[i] = xp[s + i] * win[i];
+    fft(re, im);
+    for (let k = 0; k < N; k++) { const g = gain[k <= N / 2 ? k : N - k]; re[k] *= g; im[k] *= -g; }
+    fft(re, im); // inverse via conjugation: ifft(X) = conj(fft(conj(X))) / N
+    for (let i = 0; i < N; i++) { y[s + i] += (re[i] / N) * win[i]; norm[s + i] += win[i] * win[i]; }
+  }
+  const out = new Float32Array(x.length);
+  for (let i = 0; i < x.length; i++) { const w = norm[i + pad]; out[i] = w > 1e-6 ? y[i + pad] / w : 0; }
+  return out;
+}
+
 /**
  * voice: Float32Array mono speech at srIn.
  * opts: { preset, mask, squelch, cockpit (0..1), seed }
@@ -144,7 +240,8 @@ export function renderRadio(voice, srIn, opts = {}) {
   let v = trimSilence(Float32Array.from(voice), sr);
   if (v.length === 0) throw new Error('Die Sprachausgabe war leer.');
   scaleTo(v, 0.7);
-  if (opts.mask ?? true) v = scaleTo(oxygenMask(v, sr), 0.7);
+  // The measured DCS curve already contains the in-game colouring; a mask on top would double it.
+  if ((opts.mask ?? true) && !P.profile) v = scaleTo(oxygenMask(v, sr), 0.7);
 
   const ms = (t) => Math.round((sr * t) / 1000);
   const keyLead = withSquelch ? ms(110) : ms(30);       // carrier open before speech
@@ -158,13 +255,19 @@ export function renderRadio(voice, srIn, opts = {}) {
   x.set(v, vStart);
 
   // Engine and wind noise picked up by the pilot's mic while keyed.
-  if (cockpit > 0) {
+  if (cockpit > 0 && !P.profile) {
     const rum = new Float32Array(n);
     let last = 0;
     for (let i = keyOn; i < keyOff; i++) { last = 0.985 * last + 0.15 * (rand() * 2 - 1); rum[i] = last; }
     biquad(rum, sr, 'lp', 900); biquad(rum, sr, 'hp', 120);
     const g = (0.25 * cockpit) / (peak(rum) || 1);
     for (let i = keyOn; i < keyOff; i++) x[i] += rum[i] * g;
+  }
+
+  if (P.profile) {
+    // As heard in the game recordings: no saturation, hiss or fading, only their frequency curve.
+    scaleTo(x, 0.8);
+    return scaleTo(matchProfile(resample(x, sr, SR_OUT)), PEAK_OUT);
   }
 
   // Mic preamp and transmitter: saturation, then heavy compression.

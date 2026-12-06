@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as encoders from 'wasm-media-encoders';
 import { toSpoken, splitSentences, fileNameFor } from '../js/spoken.js';
-import { renderRadio, joinChunks, PRESETS, SR_OUT, peak, resample } from '../js/radio.js';
+import { renderRadio, joinChunks, PRESETS, SR_OUT, peak, resample, matchProfile } from '../js/radio.js';
+import { DCS_PROFILE_DB } from '../js/dcs-profile.js';
+import { phonemizeSentence, phonemesToIds, isPiper, piperSpeaker } from '../js/piper.js';
 import { encode, encodeWav } from '../js/audio-io.js';
 
 test('aviation numbers are read the way pilots say them', () => {
@@ -147,4 +149,40 @@ test('OGG is Vorbis, MP3 has a frame sync', async () => {
   const sync = b.findIndex((x, i) => x === 0xff && (b[i + 1] & 0xe0) === 0xe0);
   assert.ok(sync >= 0 && sync < 1000, 'MPEG frame sync near start');
   await assert.rejects(encode('flac', out, SR_OUT, encoders), /Unbekannt/);
+});
+
+test('Piper: clause marks are put back the way piper-tts does', async () => {
+  const calls = [];
+  const fake = async (t) => { calls.push(t); return [t.toUpperCase()]; };
+  assert.equal(await phonemizeSentence('Texaco, Dodge five. Request landing!', fake), 'TEXACO, DODGE FIVE.REQUEST LANDING!');
+  assert.deepEqual(calls, ['Texaco', 'Dodge five', 'Request landing']);
+  assert.equal(await phonemizeSentence('bingo; rtb: now?', fake), 'BINGO; RTB: NOW?');
+  assert.equal(await phonemizeSentence('Winchester', fake), 'WINCHESTER');
+  assert.equal(await phonemizeSentence('', fake), '');
+});
+
+test('Piper: phoneme ids are ^ _ p _ … $ with NFD code points, unknown ones skipped', () => {
+  const map = { '^': [1], '_': [0], '$': [2], a: [14], 'ˈ': [120], 'ɛ': [61], '̃': [141], ' ': [3] };
+  assert.deepEqual(phonemesToIds('a ˈɛ', map), [1, 0, 14, 0, 3, 0, 120, 0, 61, 0, 2]);
+  assert.deepEqual(phonemesToIds('ã', map), [1, 0, 14, 0, 141, 0, 2]); // ã -> a + combining tilde
+  assert.deepEqual(phonemesToIds('a#', map), [1, 0, 14, 0, 2]);
+  assert.ok(isPiper('piper:182') && !isPiper('am_michael') && !isPiper('piper:'));
+  assert.equal(piperSpeaker('piper:182'), 182);
+});
+
+test('DCS profile: output spectrum follows the measured in-game curve', () => {
+  const n = SR_OUT * 3;
+  let seed = 5;
+  const r = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648) * 2 - 1;
+  const noise = Float32Array.from({ length: n }, r);
+  const out = matchProfile(noise);
+  assert.equal(out.length, n);
+  assert.ok(out.every(Number.isFinite));
+  // Band levels relative to 1-2 kHz must match the profile within 3 dB.
+  const prof = (lo, hi) => { let s = 0; for (let k = Math.ceil(lo * 2048 / SR_OUT); k <= Math.floor(hi * 2048 / SR_OUT); k++) s += 10 ** (DCS_PROFILE_DB[k] / 10); return s; };
+  const ref = [1000, 2000];
+  for (const [lo, hi] of [[100, 300], [400, 800], [2000, 3000], [3000, 3600], [5000, 8000]]) {
+    const want = db(prof(lo, hi), prof(...ref)), got = db(bandEnergy(out, SR_OUT, lo, hi), bandEnergy(out, SR_OUT, ...ref));
+    assert.ok(Math.abs(want - got) < 3, `${lo}-${hi} Hz: profile ${want.toFixed(1)} dB, output ${got.toFixed(1)} dB`);
+  }
 });

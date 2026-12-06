@@ -11,6 +11,8 @@
   },
   "devDependencies": {
     "kokoro-js": "1.2.1",
+    "onnxruntime-web": "1.22.0-dev.20250409-89f8206ba4",
+    "phonemizer": "1.2.1",
     "wasm-media-encoders": "0.7.0"
   }
 }

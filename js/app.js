@@ -4,7 +4,11 @@ import { encode, FORMATS } from './audio-io.js';
 import * as encoders from '../vendor/wasm-media-encoders.mjs';
 
 // Grades from the Kokoro model card (A best … F worst).
+// Piper voices are LibriTTS-R speakers (CC BY 4.0) from one multi-speaker model; the model
+// (~80 MB) loads on first use. Speaker 182 came closest to the DCS pilot voice in a comparison
+// of all 904 speakers against the game recordings.
 const VOICES = [
+  { id: 'piper:182', name: 'Piper 182', note: 'Amerikanisch · Piper', m: 1, rec: 'ähnlich wie im Spiel' },
   { id: 'am_michael', name: 'Michael', acc: 'US', g: 'C+', m: 1 },
   { id: 'am_fenrir', name: 'Fenrir', acc: 'US', g: 'C+', m: 1 },
   { id: 'am_puck', name: 'Puck', acc: 'US', g: 'C+', m: 1 },
@@ -75,9 +79,9 @@ function renderVoices() {
     b.setAttribute('aria-checked', String(v.id === S.voice));
     const name = document.createElement('b'); name.textContent = v.name;
     const info = document.createElement('span');
-    info.textContent = `${v.acc === 'UK' ? 'Britisch' : 'Amerikanisch'} · ${v.g}`;
-    info.title = 'Qualitätsnote laut Modellkarte (A beste … F schlechteste)';
-    if (GOOD.has(v.g)) { const r = document.createElement('span'); r.className = 'rec'; r.textContent = 'empfohlen'; info.append(r); }
+    info.textContent = v.note || `${v.acc === 'UK' ? 'Britisch' : 'Amerikanisch'} · ${v.g}`;
+    info.title = v.note ? 'Stimme aus dem Piper-Modell LibriTTS-R (CC BY 4.0), wird beim ersten Gebrauch geladen (rund 80 MB)' : 'Qualitätsnote laut Modellkarte (A beste … F schlechteste)';
+    if (v.rec || GOOD.has(v.g)) { const r = document.createElement('span'); r.className = 'rec'; r.textContent = v.rec || 'empfohlen'; info.append(r); }
     b.append(name, info);
     b.addEventListener('click', () => { S.voice = v.id; save(); renderVoices(); });
     el.voices.append(b);
@@ -87,6 +91,9 @@ function renderVoices() {
 function renderRadioSettings() {
   segment(el.presets, Object.entries(PRESETS).map(([k, p]) => [k, p.label]), S.preset, (k) => { S.preset = k; save(); renderRadioSettings(); });
   el.presetHint.textContent = PRESETS[S.preset].hint;
+  // The DCS curve is used as measured; these effects are not applied with it.
+  const fixed = !!PRESETS[S.preset].profile;
+  for (const k of ['mask', 'squelch', 'cockpit']) { el[k].disabled = fixed; el[k].closest('label, .row').classList.toggle('off', fixed); }
   segment(el.formats, Object.entries(FORMATS).map(([k, f]) => [k, f.label]), S.format, (k) => {
     S.format = k; save(); renderRadioSettings();
     if (current) el.fname.value = el.fname.value.replace(/\.[a-z0-9]+$/i, '') + '.' + k;
@@ -137,7 +144,7 @@ function initControls() {
 
 /* ---------- Speech engine (worker) ---------- */
 const worker = new Worker(new URL('./tts-worker.js', import.meta.url), { type: 'module' });
-let ready = false, busy = false, jobId = 0;
+let ready = false, busy = false, jobId = 0, readyText = '';
 const pending = new Map();
 
 function setStatus(text, state) {
@@ -153,9 +160,13 @@ worker.onmessage = ({ data: m }) => {
   } else if (m.type === 'ready') {
     ready = true; el.loadBar.hidden = true;
     const dev = m.device === 'webgpu' ? 'Grafikkarte' : 'Prozessor';
-    setStatus(`Bereit · ${dev}`, 'ok');
+    readyText = `Bereit · ${dev}`;
+    setStatus(readyText, 'ok');
     el.deviceInfo.textContent = `Aktuell rechnet die Sprachausgabe mit: ${dev}.`;
     updateTx();
+  } else if (m.type === 'piper-ready') {
+    el.loadBar.hidden = true;
+    if (ready) setStatus(readyText, 'ok');
   } else if (m.type === 'log') {
     el.deviceInfo.textContent = m.message;
   } else if (m.type === 'step') {
@@ -163,7 +174,7 @@ worker.onmessage = ({ data: m }) => {
   } else if (m.type === 'audio') {
     pending.get(m.id)?.resolve(m); pending.delete(m.id);
   } else if (m.type === 'error') {
-    if (m.id != null && pending.has(m.id)) { pending.get(m.id).reject(new Error(m.message)); pending.delete(m.id); }
+    if (m.id != null && pending.has(m.id)) { el.loadBar.hidden = true; pending.get(m.id).reject(new Error(m.message)); pending.delete(m.id); }
     else { setStatus('Sprachmodell konnte nicht laden', 'bad'); showError(`Das Sprachmodell konnte nicht geladen werden: ${m.message}. Internetverbindung prüfen und die Seite neu laden.`); }
   }
 };
@@ -196,7 +207,8 @@ async function produce(text, { addToHistory }) {
   const sentences = splitSentences(toSpoken(text, { aviation: S.aviation }));
   if (!sentences.length) throw new Error('Bitte zuerst einen englischen Funkspruch eingeben.');
   const voice = S.voice, format = S.format, opts = { preset: S.preset, mask: S.mask, squelch: S.squelch, cockpit: S.cockpit };
-  const res = await speak(sentences, voice, S.speed, (m) => updateTx(m.count > 1 ? `Spreche Satz ${m.done + 1} von ${m.count} …` : 'Spreche …'));
+  const res = await speak(sentences, voice, S.speed, (m) => updateTx(m.loading ? 'Lade Piper-Stimme (einmalig, rund 80 MB) …'
+    : m.count > 1 ? `Spreche Satz ${m.done + 1} von ${m.count} …` : 'Spreche …'));
   updateTx('Funkeffekt …');
   await new Promise((r) => setTimeout(r)); // let the label paint before the DSP blocks
   const samples = renderRadio(joinChunks(res.chunks, res.sr), res.sr, { ...opts, seed: (Math.random() * 2 ** 32) >>> 0 });
@@ -335,5 +347,5 @@ renderHistory();
 drawWave();
 updateTx();
 setStatus('Lade Sprachmodell …');
-worker.postMessage({ type: 'load', backend: S.cpuOnly ? 'wasm' : 'auto', voices: VOICES.map((v) => v.id) });
+worker.postMessage({ type: 'load', backend: S.cpuOnly ? 'wasm' : 'auto', voices: VOICES.filter((v) => !v.note).map((v) => v.id) });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
