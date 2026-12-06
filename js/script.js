@@ -117,3 +117,20 @@ function peakOf(x) {
   for (let i = 0; i < x.length; i++) { const a = Math.abs(x[i]); if (a > p) p = a; }
   return p;
 }
+
+// Placeholders like {Rufname}: written once per Drehbuch, filled in before speaking.
+const VAR_RE = /\{\s*([\p{L}\p{N}_ -]{1,30}?)\s*\}/gu;
+const varKey = (name) => name.trim().toLowerCase();
+
+/** Placeholder names used in the given texts, in order of first use (case-insensitive). */
+export function findVars(texts) {
+  const seen = new Map();
+  for (const t of texts) for (const m of String(t ?? '').matchAll(VAR_RE)) if (!seen.has(varKey(m[1]))) seen.set(varKey(m[1]), m[1].trim());
+  return [...seen.values()];
+}
+
+/** Replace {name} by its value; unknown or empty placeholders stay visible so they are noticed. */
+export function fillVars(text, vars = {}) {
+  const v = Object.fromEntries(Object.entries(vars).map(([k, x]) => [varKey(k), String(x ?? '').trim()]));
+  return String(text ?? '').replace(VAR_RE, (m, name) => v[varKey(name)] || m);
+}

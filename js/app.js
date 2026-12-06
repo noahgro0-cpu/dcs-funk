@@ -2,7 +2,7 @@ import { toSpoken, splitSentences, fileNameFor } from './spoken.js';
 import { renderRadio, joinChunks, PRESETS, SR_OUT, resample } from './radio.js';
 import { encode, FORMATS } from './audio-io.js';
 import { isPiper } from './piper.js';
-import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, PAUSE_STEP, PAUSE_MAX } from './script.js';
+import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, PAUSE_STEP, PAUSE_MAX, findVars, fillVars } from './script.js';
 import * as encoders from '../vendor/wasm-media-encoders.mjs';
 
 // Grades from the Kokoro model card (A best … F worst).
@@ -51,7 +51,7 @@ for (const id of ['status', 'lamp', 'statusText', 'loadBar', 'loadFill', 'rows',
   'voiceTabs', 'voices', 'speed', 'speedOut', 'preview', 'presets', 'presetHint', 'mask', 'squelch', 'aviation', 'cockpit',
   'cockpitOut', 'formats', 'formatHint', 'tx', 'txLabel', 'txSub', 'error', 'wave', 'emptyOut', 'outRow', 'play', 'fname',
   'save', 'meta', 'hist', 'histEmpty', 'cpuOnly', 'deviceInfo', 'pron', 'pronAdd', 'dataExport', 'dataImport', 'dataFile',
-  'dataInfo']) el[id] = $(id);
+  'dataInfo', 'vars', 'undo']) el[id] = $(id);
 
 /* ---------- Storage ---------- */
 // localStorage may be missing or full; a failure is reported once instead of silently losing work.
@@ -68,7 +68,7 @@ function load(key, fallback) {
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const DEFAULTS = { voice: 'am_michael', male: true, speed: 1.1, preset: 'standard', mask: true, squelch: true,
-  aviation: true, cockpit: 0.3, format: 'ogg', cpuOnly: false, rows: null, active: 0, script: '' };
+  aviation: true, cockpit: 0.3, format: 'ogg', cpuOnly: false, rows: null, active: 0, script: '', vars: {} };
 let S = { ...DEFAULTS, ...load('funk-settings', {}) };
 if (!voiceById(S.voice)) S.voice = DEFAULTS.voice;
 if (!PRESETS[S.preset]) S.preset = DEFAULTS.preset;
@@ -82,7 +82,26 @@ if (!Array.isArray(S.rows) || !S.rows.length) S.rows = [cleanRow({ voice: S.voic
 S.rows = S.rows.map(cleanRow);
 delete S.text;
 S.active = Math.min(Math.max(0, S.active | 0), S.rows.length - 1);
+if (!S.vars || typeof S.vars !== 'object' || Array.isArray(S.vars)) S.vars = {};
 const save = () => store('funk-settings', S);
+
+/* ---------- Undo ---------- */
+// Snapshots of the script before each change; typing counts as one change per text field visit.
+const undoStack = [];
+let typingSnap = false;
+function pushUndo() {
+  undoStack.push(JSON.stringify({ rows: S.rows, vars: S.vars, active: S.active, script: S.script }));
+  if (undoStack.length > 50) undoStack.shift();
+  if (el.undo) el.undo.disabled = false;
+}
+function undo() {
+  const snap = undoStack.pop();
+  if (!snap) return;
+  const d = JSON.parse(snap);
+  S.rows = d.rows; S.vars = d.vars; S.active = Math.min(d.active, S.rows.length - 1); S.script = d.script;
+  save(); renderScripts(); renderRows(); renderVoices(); renderVars(true);
+  el.undo.disabled = !undoStack.length;
+}
 
 let bausteine = load('funk-bausteine', []).filter((b) => typeof b === 'string');
 let drehbuecher = load('funk-drehbuecher', {});
@@ -123,7 +142,7 @@ function renderVoices() {
     b.addEventListener('click', () => {
       const r = activeRow();
       S.voice = v.id;
-      if (r?.kind === 'tts') r.voice = v.id;
+      if (r?.kind === 'tts' && r.voice !== v.id) { pushUndo(); r.voice = v.id; }
       save(); renderVoices(); renderRows();
     });
     el.voices.append(b);
@@ -170,6 +189,7 @@ function setActive(i) {
 function moveRow(i, d) {
   const j = i + d;
   if (j < 0 || j >= S.rows.length) return;
+  pushUndo();
   [S.rows[i], S.rows[j]] = [S.rows[j], S.rows[i]];
   S.active = j; save(); renderRows();
   el.rows.children[j]?.querySelector(`button[data-move="${d}"]`)?.focus();
@@ -178,6 +198,7 @@ function moveRow(i, d) {
 function removeRow(i) {
   const r = S.rows[i];
   if (r.kind === 'tts' && r.text.trim() && !confirm('Diese Zeile löschen?')) return;
+  pushUndo();
   S.rows.splice(i, 1);
   audioData.delete(r.id);
   if (!S.rows.length) S.rows.push(cleanRow({ voice: S.voice }));
@@ -189,7 +210,7 @@ function pauseStepper(row) {
   const wrap = document.createElement('div'); wrap.className = 'stepper';
   const label = document.createElement('span'); label.textContent = 'Pause danach';
   const out = document.createElement('output'); out.textContent = formatPause(row.pause);
-  const set = (v) => { row.pause = roundPause(v); out.textContent = formatPause(row.pause); save(); };
+  const set = (v) => { pushUndo(); row.pause = roundPause(v); out.textContent = formatPause(row.pause); save(); };
   wrap.append(label,
     iconButton('–', `Pause danach ${fmtNum(PAUSE_STEP)} s kürzer`, () => set(row.pause - PAUSE_STEP)), out,
     iconButton('+', `Pause danach ${fmtNum(PAUSE_STEP)} s länger`, () => set(Math.min(PAUSE_MAX, row.pause + PAUSE_STEP))));
@@ -213,7 +234,7 @@ function renderRows() {
       sel.setAttribute('aria-label', `Stimme für Zeile ${i + 1}`);
       for (const v of VOICES) { const o = document.createElement('option'); o.value = v.id; o.textContent = `${v.name}${v.m ? '' : ' (w)'}`; sel.append(o); }
       sel.value = row.voice;
-      sel.addEventListener('change', () => { row.voice = sel.value; S.voice = sel.value; S.male = !!voiceById(sel.value).m; save(); renderRows(); renderVoices(); });
+      sel.addEventListener('change', () => { pushUndo(); row.voice = sel.value; S.voice = sel.value; S.male = !!voiceById(sel.value).m; save(); renderRows(); renderVoices(); });
       head.append(sel);
     } else {
       li.style.setProperty('--rc', '#a3adb0');
@@ -224,6 +245,7 @@ function renderRows() {
     if (row.kind === 'tts' && isPiper(row.voice)) {
       tools.append(iconButton('↻', 'Neue Variante sprechen (Piper betont jedes Mal etwas anders)', () => { row.variant++; save(); previewRow(i); }));
     }
+    tools.append(iconButton('⬇', `Nur Zeile ${i + 1} als Datei speichern`, () => exportRow(i)));
     if (row.kind === 'tts') tools.append(iconButton('☆', 'Als Schnellbaustein speichern', () => addBaustein(row.text)));
     const up = iconButton('↑', 'Nach oben', () => moveRow(i, -1)); up.dataset.move = '-1'; up.disabled = i === 0;
     const down = iconButton('↓', 'Nach unten', () => moveRow(i, 1)); down.dataset.move = '1'; down.disabled = i === S.rows.length - 1;
@@ -239,7 +261,8 @@ function renderRows() {
       ta.placeholder = i === 0 ? 'Nalchik tower, Dodge 5, request takeoff.' : 'Nächster Funkspruch …';
       const count = document.createElement('span');
       const remember = () => { lastField = ta; lastSel = [ta.selectionStart, ta.selectionEnd]; };
-      ta.addEventListener('input', () => { row.text = ta.value; count.textContent = `${ta.value.length} / ${MAX_ROW}`; save(); renderSpoken(); remember(); });
+      ta.addEventListener('focus', () => { typingSnap = false; });
+      ta.addEventListener('input', () => { if (!typingSnap) { pushUndo(); typingSnap = true; } row.text = ta.value; count.textContent = `${ta.value.length} / ${MAX_ROW}`; save(); renderSpoken(); renderVars(); remember(); });
       for (const ev of ['keyup', 'click', 'select', 'focus']) ta.addEventListener(ev, remember);
       ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); transmit(); } });
       const foot = document.createElement('div'); foot.className = 'mfd-foot';
@@ -291,6 +314,7 @@ function audioControls(row) {
 }
 
 function insertAt(ta, text, sel = [ta.selectionStart ?? ta.value.length, ta.selectionEnd ?? ta.value.length]) {
+  pushUndo(); typingSnap = true;
   const [s, e] = sel;
   const before = ta.value.slice(0, s), sep = before && !/\s$/.test(before) && !/^\s/.test(text) ? ' ' : '';
   ta.value = (before + sep + text + ta.value.slice(e)).slice(0, MAX_ROW);
@@ -300,6 +324,7 @@ function insertAt(ta, text, sel = [ta.selectionStart ?? ta.value.length, ta.sele
 }
 
 function addRow(row) {
+  pushUndo();
   S.rows.splice(S.active + 1, 0, row);
   S.active += 1; save(); renderRows(); renderVoices();
   el.rows.children[S.active]?.querySelector('textarea, button')?.focus();
@@ -308,7 +333,7 @@ function addRow(row) {
 function renderSpoken() {
   const r = activeRow();
   if (!r || r.kind !== 'tts') { el.spokenWrap.hidden = true; return; }
-  const { lead, parts, tail } = parseRow(r.text);
+  const { lead, parts, tail } = parseRow(fillVars(r.text, S.vars));
   const pause = (s) => (s ? ` ⏸${formatPause(s)} ` : '');
   const spoken = pause(lead) + parts.map((p) => toSpoken(applyPronunciation(p.text, aussprache), { aviation: S.aviation }) + pause(p.pauseAfter)).join('') + pause(tail);
   el.spoken.textContent = spoken.trim();
@@ -362,15 +387,20 @@ function renderScripts() {
 
 el.scriptSel.addEventListener('change', () => {
   const name = el.scriptSel.value;
+  pushUndo();
   if (!name) { S.script = ''; S.rows = [cleanRow({ voice: S.voice })]; S.active = 0; }
-  else { S.script = name; S.rows = (drehbuecher[name] || []).map(cleanRow); if (!S.rows.length) S.rows = [cleanRow({})]; S.active = 0; }
-  save(); renderScripts(); renderRows(); renderVoices();
+  else {
+    const d = drehbuecher[name], rows = Array.isArray(d) ? d : d?.rows || [];
+    S.script = name; S.rows = rows.map(cleanRow); if (!S.rows.length) S.rows = [cleanRow({})]; S.active = 0;
+    S.vars = { ...(Array.isArray(d) ? {} : d?.vars || {}) };
+  }
+  save(); renderScripts(); renderRows(); renderVoices(); renderVars(true);
 });
 el.scriptSave.addEventListener('click', () => {
   const name = (prompt('Name des Drehbuchs:', S.script || '') || '').trim().slice(0, 60);
   if (!name) return;
   if (drehbuecher[name] && name !== S.script && !confirm(`«${name}» gibt es schon. Überschreiben?`)) return;
-  drehbuecher[name] = storableRows(); S.script = name;
+  drehbuecher[name] = { rows: storableRows(), vars: { ...S.vars } }; S.script = name;
   if (store('funk-drehbuecher', drehbuecher)) save();
   renderScripts();
 });
@@ -416,7 +446,12 @@ el.dataFile.addEventListener('change', async () => {
     if (d?.app !== 'funkspruch-studio') throw new Error('keine Sicherungsdatei des Funkspruch-Studios');
     const nb = (Array.isArray(d.bausteine) ? d.bausteine : []).filter((b) => typeof b === 'string' && b.trim()).map((b) => b.slice(0, MAX_ROW));
     bausteine = [...new Set([...bausteine, ...nb])];
-    for (const [name, rows] of Object.entries(d.drehbuecher || {})) if (Array.isArray(rows)) drehbuecher[String(name).slice(0, 60)] = rows.map(cleanRow).map((r) => (r.kind === 'audio' ? { ...r, id: undefined } : r));
+    for (const [name, v] of Object.entries(d.drehbuecher || {})) {
+      const rows = Array.isArray(v) ? v : v?.rows;
+      if (!Array.isArray(rows)) continue;
+      const vars = Object.fromEntries(Object.entries(Array.isArray(v) ? {} : v?.vars || {}).map(([k, x]) => [String(k).slice(0, 30), String(x).slice(0, 60)]));
+      drehbuecher[String(name).slice(0, 60)] = { rows: rows.map(cleanRow).map((r) => (r.kind === 'audio' ? { ...r, id: undefined } : r)), vars };
+    }
     for (const p of Array.isArray(d.aussprache) ? d.aussprache : []) {
       if (typeof p?.from !== 'string' || typeof p?.to !== 'string') continue;
       const hit = aussprache.find((x) => x.from.toLowerCase() === p.from.toLowerCase());
@@ -443,7 +478,7 @@ el.audioFile.addEventListener('change', async () => {
     for (let c = 0; c < buf.numberOfChannels; c++) { const d = buf.getChannelData(c); for (let i = 0; i < d.length; i++) mono[i] += d[i] / buf.numberOfChannels; }
     const x = buf.sampleRate === SR_OUT ? mono : resample(mono, buf.sampleRate, SR_OUT);
     let row = pendingAudioRow;
-    if (!row) { row = cleanRow({ kind: 'audio', name: f.name, pause: 0.5 }); addRow(row); }
+    if (!row) { row = cleanRow({ kind: 'audio', name: f.name, pause: 0.5 }); addRow(row); } else pushUndo();
     row.name = f.name; row.start = 0; row.end = +(x.length / SR_OUT).toFixed(1);
     audioData.set(row.id, x); save(); renderRows();
     showError('');
@@ -469,7 +504,8 @@ function initControls() {
     const prev = activeRow();
     addRow(cleanRow({ voice: prev?.kind === 'tts' ? prev.voice : S.voice }));
   });
-  renderRows(); renderVoices(); renderRadioSettings(); renderChips(); renderScripts(); renderPron();
+  renderRows(); renderVoices(); renderRadioSettings(); renderChips(); renderScripts(); renderPron(); renderVars(true);
+  el.undo.disabled = true;
 }
 
 /* ---------- Speech engine (worker) ---------- */
@@ -550,7 +586,7 @@ function updateTx(sub) {
   el.txSub.textContent = sub || (!ready ? 'Modell wird geladen' : 'Strg + Enter');
 }
 
-const speakable = (r) => r.kind === 'audio' ? audioData.has(r.id) : parseRow(r.text).parts.length > 0;
+const speakable = (r) => r.kind === 'audio' ? audioData.has(r.id) : parseRow(fillVars(r.text, S.vars)).parts.length > 0;
 
 // One row -> { x, speechStart, speechEnd, lead, pauseAfter } at SR_OUT.
 async function renderRow(row, { first, last, label }) {
@@ -562,7 +598,7 @@ async function renderRow(row, { first, last, label }) {
     while (b > a && Math.abs(x[b]) < 0.01) b--;
     return { x, speechStart: a, speechEnd: b, lead: 0, pauseAfter: row.pause };
   }
-  const { lead, parts, tail } = parseRow(row.text);
+  const { lead, parts, tail } = parseRow(fillVars(row.text, S.vars));
   const voiced = [];
   let sr = 24000;
   for (const p of parts) {
@@ -581,6 +617,8 @@ async function renderRow(row, { first, last, label }) {
 }
 
 async function produce(rows, { addToHistory, name }) {
+  const open = findVars(rows.filter((r) => r.kind === 'tts').map((r) => fillVars(r.text, S.vars)));
+  if (open.length) throw new Error(`Bitte zuerst einen Wert für ${open.map((v) => '{' + v + '}').join(', ')} eintragen (Feld «Platzhalter» über den Zeilen).`);
   const list = rows.filter(speakable);
   if (!list.length) throw new Error('Bitte zuerst einen englischen Funkspruch ins Drehbuch schreiben.');
   const rendered = [];
@@ -597,8 +635,8 @@ async function produce(rows, { addToHistory, name }) {
   const ttsRows = list.filter((r) => r.kind === 'tts');
   const voices = [...new Set(ttsRows.map((r) => r.voice))];
   const voiceLabel = voices.length === 1 ? voiceById(voices[0])?.name : voices.length ? `${voices.length} Stimmen` : 'Audiodatei';
-  const text = list.map((r) => (r.kind === 'tts' ? r.text.replace(/\s+/g, ' ').trim() : `[${r.name}]`)).join(' / ');
-  const firstText = ttsRows[0]?.text.replace(/\[[^\]]*\]/g, ' ') || 'funkspruch';
+  const text = list.map((r) => (r.kind === 'tts' ? fillVars(r.text, S.vars).replace(/\s+/g, ' ').trim() : `[${r.name}]`)).join(' / ');
+  const firstText = fillVars(ttsRows[0]?.text || '', S.vars).replace(/\[[^\]]*\]/g, ' ') || 'funkspruch';
   const fileName = name ? cleanName(name, format) : fileNameFor(firstText, voices.length === 1 ? voices[0] : '', format);
   const clip = { blob, url: URL.createObjectURL(blob), samples, text, voiceLabel, preset: S.preset, format, name: fileName };
   if (addToHistory) addHistory(clip);
@@ -617,6 +655,42 @@ function transmit() {
     showClip(clip); play(clip);
   });
 }
+
+function exportRow(i) {
+  return run(async () => {
+    const clip = await produce([S.rows[i]], { addToHistory: true });
+    await saveClip(clip, clip.name);
+  });
+}
+
+// One input per {Platzhalter} used in the rows; re-built only when the set of names changes.
+let varNames = '';
+function renderVars(force) {
+  const names = findVars(S.rows.filter((r) => r.kind === 'tts').map((r) => r.text));
+  if (!force && names.join('|') === varNames) return;
+  varNames = names.join('|');
+  el.vars.innerHTML = '';
+  el.vars.hidden = !names.length;
+  if (!names.length) return;
+  const h = document.createElement('span'); h.className = 'vars-title'; h.textContent = 'Platzhalter';
+  el.vars.append(h);
+  for (const n of names) {
+    const l = document.createElement('label'); l.className = 'num-in';
+    const span = document.createElement('span'); span.textContent = `{${n}}`;
+    const inp = document.createElement('input'); inp.maxLength = 60; inp.spellcheck = false;
+    const key = Object.keys(S.vars).find((k) => k.toLowerCase() === n.toLowerCase()) || n;
+    inp.value = S.vars[key] || ''; inp.placeholder = n === 'Rufname' ? 'Dodge 5' : '';
+    inp.addEventListener('focus', () => pushUndo(), { once: true });
+    inp.addEventListener('input', () => { S.vars[key] = inp.value; save(); renderSpoken(); });
+    l.append(span, inp);
+    el.vars.append(l);
+  }
+}
+el.undo.addEventListener('click', undo);
+document.addEventListener('keydown', (e) => {
+  // Text fields keep their own Strg+Z; elsewhere it undoes the last script change.
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !/^(TEXTAREA|INPUT|SELECT)$/.test(document.activeElement?.tagName)) { e.preventDefault(); undo(); }
+});
 
 function previewRow(i) {
   return run(async () => {
