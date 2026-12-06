@@ -1,8 +1,10 @@
-// Runs the Kokoro TTS model off the main thread.
+// Runs the speech models off the main thread: Kokoro (loaded at start) and
+// Piper (loaded on first use of a "piper:<speaker>" voice).
 // In:  {type:'load', backend:'auto'|'wasm'} | {type:'speak', id, sentences, voice, speed}
 // Out: {type:'progress', loaded, total} | {type:'ready', device} | {type:'step', id, done, count}
 //      {type:'audio', id, chunks, sr} | {type:'error', id?, message}
 import { KokoroTTS } from '../vendor/kokoro.web.js';
+import { PIPER_MODEL, isPiper, piperSpeaker, phonemizeSentence, phonemesToIds } from './piper.js';
 
 const MODEL = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 let tts = null;
@@ -65,7 +67,70 @@ async function loadModel(backend) {
   postMessage({ type: 'ready', device: 'wasm' });
 }
 
+/* ---------- Piper ---------- */
+let piper = null; // { ort, session, config, phonemize }
+
+// Download once with progress, then serve from the Cache API (offline later).
+async function cachedBytes(url, expected) {
+  const cache = await caches.open('piper-models').catch(() => null);
+  const hit = await cache?.match(url);
+  if (hit) return new Uint8Array(await hit.arrayBuffer());
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`Download fehlgeschlagen (${r.status})`);
+  const total = Number(r.headers.get('content-length')) || expected || 0;
+  const reader = r.body.getReader(), parts = [];
+  let loaded = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); loaded += value.length;
+    if (expected) postMessage({ type: 'progress', loaded, total: Math.max(total, loaded) });
+  }
+  const bytes = new Uint8Array(loaded);
+  let o = 0; for (const p of parts) { bytes.set(p, o); o += p.length; }
+  await cache?.put(url, new Response(bytes)).catch(() => {});
+  return bytes;
+}
+
+async function loadPiper() {
+  if (piper) return piper;
+  const ort = await import('../vendor/ort.wasm.min.mjs');
+  // The 11 MB runtime comes from jsDelivr in exactly the bundled version (cached by sw.js).
+  ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ort.env.versions.web}/dist/`;
+  const { phonemize } = await import('../vendor/phonemizer.js');
+  const config = JSON.parse(new TextDecoder().decode(await cachedBytes(PIPER_MODEL.config)));
+  const model = await cachedBytes(PIPER_MODEL.onnx, PIPER_MODEL.bytes);
+  const session = await ort.InferenceSession.create(model, { executionProviders: ['wasm'] });
+  piper = { ort, session, config, phonemize };
+  postMessage({ type: 'piper-ready' });
+  return piper;
+}
+
+async function piperSay(text, speaker, speed) {
+  const { ort, session, config, phonemize } = await loadPiper();
+  const ids = phonemesToIds(await phonemizeSentence(text, phonemize, config.espeak.voice), config.phoneme_id_map);
+  const inf = config.inference;
+  const feeds = {
+    input: new ort.Tensor('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]),
+    input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
+    scales: new ort.Tensor('float32', Float32Array.from([inf.noise_scale, inf.length_scale / speed, inf.noise_w]), [3]),
+    sid: new ort.Tensor('int64', BigInt64Array.from([BigInt(speaker)]), [1]),
+  };
+  const { output } = await session.run(feeds);
+  return { audio: Float32Array.from(output.data), sr: config.audio.sample_rate };
+}
+
 async function speak({ id, sentences, voice, speed }) {
+  if (isPiper(voice)) {
+    const chunks = [];
+    let sr = 22050;
+    for (let i = 0; i < sentences.length; i++) {
+      postMessage({ type: 'step', id, done: i, count: sentences.length, loading: !piper });
+      const out = await piperSay(sentences[i], piperSpeaker(voice), speed);
+      chunks.push(out.audio); sr = out.sr;
+    }
+    return postMessage({ type: 'audio', id, chunks, sr }, chunks.map((c) => c.buffer));
+  }
   if (!tts) throw new Error('Das Sprachmodell ist noch nicht geladen.');
   const chunks = [];
   for (let i = 0; i < sentences.length; i++) {
