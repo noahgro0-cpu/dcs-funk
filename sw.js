@@ -1,10 +1,10 @@
 // Offline support. The app shell is cached on install; the speech runtime
 // (jsDelivr) and fonts are cached the first time they load. The model files
 // from Hugging Face are cached by Transformers.js itself, so they pass through.
-const SHELL = 'funk-shell-v5';
+const SHELL = 'funk-shell-v6';
 const RUNTIME = 'funk-runtime-v1';
 const FILES = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/radio.js', 'js/spoken.js', 'js/audio-io.js',
-  'js/tts-worker.js', 'js/piper.js', 'js/dcs-profile.js', 'js/script.js', 'vendor/kokoro.web.js', 'vendor/wasm-media-encoders.mjs',
+  'js/tts-worker.js', 'js/piper.js', 'js/dcs-profile.js', 'js/script.js', 'js/originals.js', 'vendor/kokoro.web.js', 'vendor/wasm-media-encoders.mjs',
   'vendor/ort.wasm.min.mjs', 'vendor/phonemizer.js', 'manifest.webmanifest',
   'icon.svg', 'icon-192.png', 'icon-512.png'];
 

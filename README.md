@@ -9,6 +9,7 @@ Läuft komplett im Browser: kein Abo, kein API-Schlüssel, keine Kosten, nach de
 - **Pausen:** «Pause danach» je Zeile in 0,5-s-Schritten (0–10 s); im Text eine Pause mit `[1,5 s]` (Knopf «⏸ Pause»).
   Gemessen wird von Wort zu Wort; alle Zeilen werden auf gleiche Sprachlautstärke gebracht (`js/script.js`).
 - **Schnellbausteine:** ☆ speichert eine Zeile als Baustein; Klick fügt ihn in die markierte Zeile ein, mit jeder Stimme nutzbar.
+- **Dodge-Originalaufnahmen.** Einmal den entpackten Ordner `Sounds/Speech/Sound/RUS/Common/Player` wählen. Klicks setzen Originalclips in die markierte Originalzeile ein. Ziffern verwenden die passende Anfangs-, Mittel- oder Endvariante. Die Clips liegen im Browser und werden ohne zusätzlichen Funkfilter abgespielt. Gesicherte Drehbücher enthalten die Dateiverweise. Auf einem anderen Gerät den Ordner erneut wählen. [Englisches Funkarchiv](https://files.digitalcombatsimulator.com/en/files/1412070/)
 - **Audiodatei als Zeile:** vorhandene WAV/OGG/MP3 einfügen und zuschneiden (ohne Funkeffekt, bleibt nur bis zum Neuladen im Speicher).
 - **Drehbücher, Aussprache-Liste, Datensicherung:** gespeichert im Browser (localStorage); «Daten sichern» schreibt alles in eine JSON-Datei zum Übertragen.
 
