@@ -61,26 +61,43 @@ export function joinOriginalClips(clips, sr) {
   return out;
 }
 
-async function openLibrary() {
+export function originalLibrary(entries) {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open('funk-originale', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('library');
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
+    let db, tx, finished = false;
+    const timeout = setTimeout(() => {
+      try { tx?.abort(); } catch { /* The transaction may already be committing. */ }
+      finish(new Error('Der lokale Speicher antwortet nicht.'));
+    }, entries ? 15_000 : 5_000);
 
-export async function originalLibrary(entries) {
-  const db = await openLibrary();
-  try {
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction('library', entries ? 'readwrite' : 'readonly');
-      const store = tx.objectStore('library');
-      const request = entries ? store.put([...entries], 'player') : store.get('player');
-      tx.oncomplete = () => resolve(entries ? entries : new Map(request.result || []));
-      tx.onabort = () => reject(tx.error || new Error('Speichervorgang abgebrochen'));
-    });
-  } finally {
-    db.close();
-  }
+    function finish(error, library) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      db?.close();
+      if (error) reject(error);
+      else resolve(library);
+    }
+
+    request.onupgradeneeded = () => request.result.createObjectStore('library');
+    request.onblocked = () => finish(new Error('Der lokale Speicher ist durch einen anderen Tab gesperrt.'));
+    request.onerror = () => finish(request.error);
+    request.onsuccess = () => {
+      db = request.result;
+      if (finished) { db.close(); return; }
+      db.onversionchange = () => db.close();
+      try {
+        tx = db.transaction('library', entries ? 'readwrite' : 'readonly');
+        const store = tx.objectStore('library');
+        const stored = entries ? store.put([...entries], 'player') : store.get('player');
+        tx.onabort = () => finish(tx.error || new Error('Speichervorgang abgebrochen.'));
+        tx.oncomplete = () => {
+          try { finish(null, entries ?? new Map(stored.result ?? [])); }
+          catch (error) { finish(error); }
+        };
+      } catch (error) {
+        finish(error);
+      }
+    };
+  });
 }

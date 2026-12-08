@@ -486,7 +486,7 @@ const ORIGINAL_FAVOURITES = [
   ['messages/break left.wav', 'Break left'], ['messages/break right.wav', 'Break right'],
   ['messages/checking-out.wav', 'Checking out'],
 ];
-let originalLoading = true;
+let originalSaving = false;
 
 function originalControls(row) {
   if (!row.clips.length || !originals.size) {
@@ -560,13 +560,14 @@ function showOriginalLibrary(message) {
 }
 
 async function initOriginals() {
+  el.originalInfo.textContent = 'Gespeicherte Aufnahmen werden geprüft …';
   try {
-    originals = await originalLibrary();
+    const saved = await originalLibrary();
+    if (originals.size) return;
+    originals = saved;
     showOriginalLibrary(originals.size ? `${originals.size} Aufnahmen lokal verfügbar.` : 'Einmal den entpackten Player-Ordner wählen.');
   } catch {
-    showOriginalLibrary('Ordner wählen. Der Browser kann die Aufnahmen nur für diese Sitzung laden.');
-  } finally {
-    originalLoading = false; updateTx();
+    if (!originals.size) showOriginalLibrary('Gespeicherte Aufnahmen sind nicht verfügbar. Player-Ordner wählen.');
   }
 }
 
@@ -574,8 +575,8 @@ el.originalImport.addEventListener('click', () => el.originalFiles.click());
 el.originalFiles.addEventListener('change', async () => {
   const files = [...el.originalFiles.files];
   el.originalFiles.value = '';
-  if (!files.length || busy) return;
-  originalLoading = true; updateTx();
+  if (!files.length || busy || originalSaving) return;
+  originalSaving = true; updateTx();
   try {
     const selected = indexPlayerFiles(files);
     originals = selected; decodedOriginals.clear();
@@ -586,7 +587,7 @@ el.originalFiles.addEventListener('change', async () => {
   } catch (error) {
     el.originalInfo.textContent = error.message;
   } finally {
-    originalLoading = false; updateTx();
+    originalSaving = false; updateTx();
   }
 });
 el.originalQuery.addEventListener('input', renderOriginalPicker);
@@ -730,7 +731,7 @@ function updateTx(sub) {
   const usingModel = needsModel(S.rows);
   el.tx.disabled = busy || (!ready && (usingModel || !local));
   el.preview.disabled = !ready || busy;
-  el.originalImport.disabled = originalLoading || busy;
+  el.originalImport.disabled = originalSaving || busy;
   el.rows.querySelectorAll('.tools button:first-child').forEach((b, i) => {
     const row = S.rows[i];
     b.disabled = busy || (row.kind === 'tts' ? !ready : !speakable(row));
