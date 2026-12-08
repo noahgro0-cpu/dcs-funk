@@ -8,7 +8,7 @@ import { DCS_PROFILE_DB } from '../js/dcs-profile.js';
 import { phonemizeSentence, phonemesToIds, isPiper, piperSpeaker } from '../js/piper.js';
 import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, speechRms, findVars, fillVars } from '../js/script.js';
 import { encode, encodeWav } from '../js/audio-io.js';
-import { cleanClipIds, indexPlayerFiles, resolveClip, joinOriginalClips } from '../js/originals.js';
+import { cleanClipIds, indexPlayerFiles, resolveClip, joinOriginalClips, originalLibrary } from '../js/originals.js';
 
 test('player folder import indexes original clips and ignores other roles', () => {
   const file = (webkitRelativePath) => ({ webkitRelativePath });
@@ -20,6 +20,37 @@ test('player folder import indexes original clips and ignores other roles', () =
   assert.throws(() => indexPlayerFiles(files.slice(1)), /Player-Ordner/);
   assert.throws(() => indexPlayerFiles([...files, file('Other/Common/Player/Callsign/Dodge.wav')]), /einzelnen/);
   assert.deepEqual(cleanClipIds(['callsign/dodge.wav', null, 4, 'digit:1', 'digit:11']), ['callsign/dodge.wav', 'digit:1']);
+});
+
+test('original library stops waiting for a stalled open and closes a late connection', async (t) => {
+  const request = {};
+  globalThis.indexedDB = { open: () => request };
+  t.after(() => { delete globalThis.indexedDB; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const failed = assert.rejects(originalLibrary(), /Speicher antwortet nicht/);
+  t.mock.timers.tick(5_000);
+  await failed;
+
+  request.result = { close: t.mock.fn() };
+  request.onsuccess();
+  assert.equal(request.result.close.mock.callCount(), 1);
+});
+
+test('original library aborts a stalled save', async (t) => {
+  const transaction = { objectStore: () => ({ put: () => ({}) }), abort: t.mock.fn() };
+  const db = { transaction: () => transaction, close: t.mock.fn() };
+  const request = { result: db };
+  globalThis.indexedDB = { open: () => request };
+  t.after(() => { delete globalThis.indexedDB; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const failed = assert.rejects(originalLibrary(new Map()), /Speicher antwortet nicht/);
+  request.onsuccess();
+  t.mock.timers.tick(15_000);
+  await failed;
+  assert.equal(transaction.abort.mock.callCount(), 1);
+  assert.equal(db.close.mock.callCount(), 1);
 });
 
 test('digits follow their position within runs and use available variants', () => {
