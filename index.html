@@ -47,6 +47,31 @@
       «⏸ Pause» fügt eine Pause im Satz ein, zum Beispiel <code>[1,5 s]</code> – die Zahl lässt sich im Text ändern.
       Platzhalter wie <code>{Rufname}</code> werden einmal oben ausgefüllt und gelten für alle Zeilen. ⬇ speichert nur eine Zeile.</p>
     <p class="spoken" id="spokenWrap" hidden>Gesprochen wird (markierte Zeile): <q id="spoken"></q></p>
+    <section class="originals" aria-labelledby="h-originals">
+      <h3 id="h-originals">Dodge-Originalaufnahmen</h3>
+      <div class="original-toolbar">
+        <button type="button" class="small" id="originalImport" disabled>Player-Ordner wählen</button>
+        <input type="file" id="originalFiles" webkitdirectory hidden>
+        <span class="hint" id="originalInfo" role="status">Bibliothek wird geladen …</span>
+      </div>
+      <div id="originalPicker" hidden>
+        <div class="original-toolbar">
+          <label><span>Kategorie</span>
+            <select id="originalGroup">
+              <option value="favourites">Häufig gebraucht</option>
+              <option value="callsign">Rufzeichen</option>
+              <option value="digits">Ziffern</option>
+              <option value="messages">Funksprüche</option>
+              <option value="all">Alle Aufnahmen</option>
+            </select>
+          </label>
+          <label class="original-search"><span>Aufnahme suchen</span><input type="search" id="originalQuery" placeholder="z. B. landing" maxlength="80"></label>
+          <button type="button" class="small" id="originalAddRow">+ Originalzeile</button>
+        </div>
+        <div class="chips" id="originalChips"></div>
+        <p class="hint" id="originalCount" aria-live="polite"></p>
+      </div>
+    </section>
     <h3>Schnellbausteine</h3>
     <p class="hint">Klick fügt den Baustein in die markierte Zeile ein. ☆ an einer Zeile speichert sie als eigenen Baustein.</p>
     <div class="chips" id="chips"></div>
@@ -129,7 +154,7 @@
     </details>
     <details>
       <summary>Daten sichern und übertragen</summary>
-      <p>Bausteine, Drehbücher und Aussprache-Liste liegen nur in diesem Browser. Als Datei sichern, um sie auf einen anderen Computer zu übertragen oder vor dem Löschen der Browserdaten zu schützen. Audiodateien in Drehbüchern werden nicht mitgesichert.</p>
+      <p>Bausteine, Drehbücher und Aussprache-Liste liegen nur in diesem Browser. Als Datei sichern, um sie auf einen anderen Computer zu übertragen oder vor dem Löschen der Browserdaten zu schützen. Audiodateien separat behalten. Für Originalzeilen auf einem anderen Gerät dort einmal den Player-Ordner wählen. Die Sicherung enthält die Verweise auf die Clips.</p>
       <button type="button" class="small" id="dataExport">Als Datei sichern</button>
       <button type="button" class="small" id="dataImport">Datei laden</button>
       <input type="file" id="dataFile" accept=".json,application/json" hidden>

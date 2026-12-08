@@ -3,6 +3,7 @@ import { renderRadio, joinChunks, PRESETS, SR_OUT, resample } from './radio.js';
 import { encode, FORMATS } from './audio-io.js';
 import { isPiper } from './piper.js';
 import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, PAUSE_STEP, PAUSE_MAX, findVars, fillVars } from './script.js';
+import { cleanClipIds, indexPlayerFiles, resolveClip, clipLabel, joinOriginalClips, originalLibrary, MAX_CLIPS } from './originals.js';
 import * as encoders from '../vendor/wasm-media-encoders.mjs';
 
 // Grades from the Kokoro model card (A best … F worst).
@@ -51,7 +52,8 @@ for (const id of ['status', 'lamp', 'statusText', 'loadBar', 'loadFill', 'rows',
   'voiceTabs', 'voices', 'speed', 'speedOut', 'preview', 'presets', 'presetHint', 'mask', 'squelch', 'aviation', 'cockpit',
   'cockpitOut', 'formats', 'formatHint', 'tx', 'txLabel', 'txSub', 'error', 'wave', 'emptyOut', 'outRow', 'play', 'fname',
   'save', 'meta', 'hist', 'histEmpty', 'cpuOnly', 'deviceInfo', 'pron', 'pronAdd', 'dataExport', 'dataImport', 'dataFile',
-  'dataInfo', 'vars', 'undo']) el[id] = $(id);
+  'dataInfo', 'vars', 'undo', 'originalImport', 'originalFiles', 'originalInfo', 'originalPicker', 'originalGroup',
+  'originalQuery', 'originalAddRow', 'originalChips', 'originalCount']) el[id] = $(id);
 
 /* ---------- Storage ---------- */
 // localStorage may be missing or full; a failure is reported once instead of silently losing work.
@@ -73,10 +75,13 @@ let S = { ...DEFAULTS, ...load('funk-settings', {}) };
 if (!voiceById(S.voice)) S.voice = DEFAULTS.voice;
 if (!PRESETS[S.preset]) S.preset = DEFAULTS.preset;
 if (!FORMATS[S.format]) S.format = DEFAULTS.format;
-const cleanRow = (r) => r?.kind === 'audio'
-  ? { id: r.id || uid(), kind: 'audio', name: String(r.name || 'Audiodatei'), start: +r.start || 0, end: +r.end || 0, pause: roundPause(r.pause ?? 0.5) }
-  : { id: r?.id || uid(), kind: 'tts', voice: voiceById(r?.voice) ? r.voice : S.voice, text: String(r?.text ?? '').slice(0, MAX_ROW),
-    pause: roundPause(r?.pause ?? 0.5), variant: +r?.variant || 0 };
+function cleanRow(r) {
+  const base = { id: r?.id || uid(), pause: roundPause(r?.pause ?? 0.5) };
+  if (r?.kind === 'audio') return { ...base, kind: 'audio', name: String(r.name || 'Audiodatei'), start: +r.start || 0, end: +r.end || 0 };
+  if (r?.kind === 'original') return { ...base, kind: 'original', clips: cleanClipIds(r.clips) };
+  return { ...base, kind: 'tts', voice: voiceById(r?.voice) ? r.voice : S.voice, text: String(r?.text ?? '').slice(0, MAX_ROW),
+    variant: +r?.variant || 0 };
+}
 // Earlier versions had a single text box: it becomes row 1.
 if (!Array.isArray(S.rows) || !S.rows.length) S.rows = [cleanRow({ voice: S.voice, text: S.text || '' })];
 S.rows = S.rows.map(cleanRow);
@@ -107,6 +112,8 @@ let bausteine = load('funk-bausteine', []).filter((b) => typeof b === 'string');
 let drehbuecher = load('funk-drehbuecher', {});
 let aussprache = load('funk-aussprache', []).filter((p) => p && typeof p.from === 'string');
 const audioData = new Map(); // row id -> Float32Array at SR_OUT (imported files stay in memory only)
+let originals = new Map();
+const decodedOriginals = new Map();
 
 const fmtNum = (n, d = 1) => n.toLocaleString('de-CH', { minimumFractionDigits: d, maximumFractionDigits: d });
 const fmtMB = (b) => fmtNum(b / 1048576, 0) + ' MB';
@@ -238,7 +245,9 @@ function renderRows() {
       head.append(sel);
     } else {
       li.style.setProperty('--rc', '#a3adb0');
-      const t = document.createElement('span'); t.className = 'fileName'; t.textContent = `🎵 ${row.name}`; head.append(t);
+      const t = document.createElement('span'); t.className = 'fileName';
+      t.textContent = row.kind === 'original' ? 'Dodge · Original' : `🎵 ${row.name}`;
+      head.append(t);
     }
     const tools = document.createElement('span'); tools.className = 'tools';
     tools.append(iconButton('▶', `Zeile ${i + 1} probehören`, () => previewRow(i)));
@@ -262,7 +271,7 @@ function renderRows() {
       const count = document.createElement('span');
       const remember = () => { lastField = ta; lastSel = [ta.selectionStart, ta.selectionEnd]; };
       ta.addEventListener('focus', () => { typingSnap = false; });
-      ta.addEventListener('input', () => { if (!typingSnap) { pushUndo(); typingSnap = true; } row.text = ta.value; count.textContent = `${ta.value.length} / ${MAX_ROW}`; save(); renderSpoken(); renderVars(); remember(); });
+      ta.addEventListener('input', () => { if (!typingSnap) { pushUndo(); typingSnap = true; } row.text = ta.value; count.textContent = `${ta.value.length} / ${MAX_ROW}`; save(); renderSpoken(); renderVars(); updateTx(); remember(); });
       for (const ev of ['keyup', 'click', 'select', 'focus']) ta.addEventListener(ev, remember);
       ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); transmit(); } });
       const foot = document.createElement('div'); foot.className = 'mfd-foot';
@@ -273,14 +282,16 @@ function renderRows() {
       foot.append(pb, count);
       box.append(ta, foot);
       li.append(box);
-    } else {
+    } else if (row.kind === 'audio') {
       li.append(audioControls(row));
+    } else {
+      li.append(originalControls(row));
     }
     li.append(pauseStepper(row));
     el.rows.append(li);
   });
-  el.rows.querySelectorAll('.tools button:first-child').forEach((b) => { b.disabled = !ready || busy; });
   renderSpoken();
+  updateTx();
 }
 
 function audioControls(row) {
@@ -373,7 +384,10 @@ function addBaustein(text) {
 }
 
 /* ---------- Drehbücher ---------- */
-const storableRows = () => S.rows.map((r) => (r.kind === 'audio' ? { kind: 'audio', name: r.name, start: r.start, end: r.end, pause: r.pause } : { ...r }));
+const storableRows = () => S.rows.map((r) => {
+  if (r.kind === 'audio') return { kind: 'audio', name: r.name, start: r.start, end: r.end, pause: r.pause };
+  return r.kind === 'original' ? { ...r, clips: [...r.clips] } : { ...r };
+});
 
 function renderScripts() {
   el.scriptSel.innerHTML = '';
@@ -463,7 +477,139 @@ el.dataFile.addEventListener('change', async () => {
   } catch (e) { el.dataInfo.textContent = `Laden fehlgeschlagen: ${e.message}`; }
 });
 
+/* ---------- Original recordings ---------- */
+const ORIGINAL_FAVOURITES = [
+  ['callsign/dodge.wav', 'Dodge'], ['messages/ip inbound.wav', 'IP inbound'], ['inbound.wav', 'Inbound'],
+  ['messages/request taxi to runway.wav', 'Request taxi'], ['messages/request takeoff.wav', 'Request takeoff'],
+  ['messages/request landing.wav', 'Request landing'], ['messages/request tasking.wav', 'Request tasking'],
+  ['messages/fence in.wav', 'Fence in'], ['messages/fence out.wav', 'Fence out'],
+  ['messages/break left.wav', 'Break left'], ['messages/break right.wav', 'Break right'],
+  ['messages/checking-out.wav', 'Checking out'],
+];
+let originalLoading = true;
+
+function originalControls(row) {
+  if (!row.clips.length || !originals.size) {
+    const hint = document.createElement('p'); hint.className = 'hint';
+    hint.textContent = originals.size ? 'Unten auf eine Originalaufnahme klicken.' : 'Zum Abspielen den Player-Ordner wählen.';
+    return hint;
+  }
+  const list = document.createElement('ol'); list.className = 'original-parts';
+  list.setAttribute('aria-label', 'Aufnahmen in dieser Zeile');
+  row.clips.forEach((id, i) => {
+    const part = document.createElement('li');
+    const label = clipLabel(id, originals);
+    const remove = iconButton('×', `Aufnahme ${i + 1} «${label}» entfernen`, () => {
+      pushUndo(); row.clips.splice(i, 1); save(); renderRows();
+      const buttons = el.rows.children[S.rows.indexOf(row)]?.querySelectorAll('.original-parts button');
+      (buttons?.[Math.min(i, buttons.length - 1)] ?? el.originalQuery).focus();
+    }, 'del');
+    part.append(label, remove); list.append(part);
+  });
+  return list;
+}
+
+function insertOriginal(id) {
+  const row = activeRow();
+  if (row.kind === 'original') {
+    if (row.clips.length >= MAX_CLIPS) {
+      el.originalInfo.textContent = 'Diese Zeile ist voll. Mit «+ Originalzeile» weitermachen.';
+      return;
+    }
+    pushUndo();
+    row.clips.push(id);
+  } else {
+    pushUndo();
+    const next = cleanRow({ kind: 'original', clips: id ? [id] : [], pause: row.pause });
+    if (row.kind === 'tts' && !row.text.trim()) S.rows.splice(S.active, 1, next);
+    else { S.rows.splice(S.active + 1, 0, next); S.active++; }
+  }
+  save(); renderRows(); renderVoices(); renderVars();
+  showError('');
+  el.originalInfo.textContent = `${clipLabel(id, originals)} in Zeile ${S.active + 1} eingefügt.`;
+}
+
+function renderOriginalPicker() {
+  el.originalChips.replaceChildren();
+  const query = el.originalQuery.value.trim().toLowerCase();
+  const group = el.originalGroup.value;
+  const favourites = ORIGINAL_FAVOURITES.filter(([id]) => originals.has(id));
+  const digits = Array.from({ length: 10 }, (_, i) => [`digit:${i}`, String(i)])
+    .filter(([id]) => resolveClip([id], 0, originals));
+  const paths = [...originals.keys()].filter((id) => !/^digits\/[0-9]-(begin|continue|end)\.wav$/.test(id))
+    .map((id) => [id, clipLabel(id, originals)]).sort((a, b) => a[1].localeCompare(b[1], 'en', { numeric: true }));
+  const options = query ? [...digits, ...paths].filter(([, label]) => label.toLowerCase().includes(query))
+    : group === 'favourites' ? [...favourites, ...digits] : group === 'digits' ? digits
+      : group === 'all' ? [...digits, ...paths] : paths.filter(([id]) => id.startsWith(`${group}/`));
+  const visible = options.slice(0, 48);
+  for (const [id, label] of visible) {
+    const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
+    button.title = `«${label}» ins Drehbuch einsetzen${id.includes('/') ? ` (${id.split('/')[0]})` : ''}`;
+    button.addEventListener('click', () => insertOriginal(id));
+    el.originalChips.append(button);
+  }
+  el.originalCount.textContent = !options.length ? 'Keine Aufnahme gefunden.' : options.length > visible.length
+    ? `${visible.length} von ${options.length} Aufnahmen. Mit der Suche eingrenzen.` : '';
+}
+
+function showOriginalLibrary(message) {
+  el.originalInfo.textContent = message;
+  el.originalPicker.hidden = !originals.size;
+  if (originals.size) renderOriginalPicker();
+  renderRows();
+}
+
+async function initOriginals() {
+  try {
+    originals = await originalLibrary();
+    showOriginalLibrary(originals.size ? `${originals.size} Aufnahmen lokal verfügbar.` : 'Einmal den entpackten Player-Ordner wählen.');
+  } catch {
+    showOriginalLibrary('Ordner wählen. Der Browser kann die Aufnahmen nur für diese Sitzung laden.');
+  } finally {
+    originalLoading = false; updateTx();
+  }
+}
+
+el.originalImport.addEventListener('click', () => el.originalFiles.click());
+el.originalFiles.addEventListener('change', async () => {
+  const files = [...el.originalFiles.files];
+  el.originalFiles.value = '';
+  if (!files.length || busy) return;
+  originalLoading = true; updateTx();
+  try {
+    const selected = indexPlayerFiles(files);
+    originals = selected; decodedOriginals.clear();
+    showOriginalLibrary(`${selected.size} Aufnahmen geladen. Klick fügt sie ins Drehbuch ein.`);
+    try { await originalLibrary(selected); } catch {
+      el.originalInfo.textContent = `${selected.size} Aufnahmen für diese Sitzung geladen.`;
+    }
+  } catch (error) {
+    el.originalInfo.textContent = error.message;
+  } finally {
+    originalLoading = false; updateTx();
+  }
+});
+el.originalQuery.addEventListener('input', renderOriginalPicker);
+el.originalGroup.addEventListener('change', () => { el.originalQuery.value = ''; renderOriginalPicker(); });
+el.originalAddRow.addEventListener('click', () => addRow(cleanRow({ kind: 'original' })));
+
 /* ---------- Audio import ---------- */
+async function decodeAudioFile(file) {
+  const ctx = new OfflineAudioContext(1, 1, SR_OUT);
+  const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+  const mono = new Float32Array(buf.length);
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const data = buf.getChannelData(c);
+    for (let i = 0; i < data.length; i++) mono[i] += data[i] / buf.numberOfChannels;
+  }
+  return buf.sampleRate === SR_OUT ? mono : resample(mono, buf.sampleRate, SR_OUT);
+}
+
+async function decodeOriginal(entry) {
+  if (!decodedOriginals.has(entry)) decodedOriginals.set(entry, await decodeAudioFile(entry.file));
+  return decodedOriginals.get(entry);
+}
+
 let pendingAudioRow = null;
 function pickAudio(row) { pendingAudioRow = row; el.audioFile.click(); }
 el.addAudio.addEventListener('click', () => pickAudio(null));
@@ -472,11 +618,7 @@ el.audioFile.addEventListener('change', async () => {
   if (!f) return;
   try {
     if (f.size > 100e6) throw new Error('Datei grösser als 100 MB');
-    const ctx = new OfflineAudioContext(1, 1, SR_OUT);
-    const buf = await ctx.decodeAudioData(await f.arrayBuffer());
-    const mono = new Float32Array(buf.length);
-    for (let c = 0; c < buf.numberOfChannels; c++) { const d = buf.getChannelData(c); for (let i = 0; i < d.length; i++) mono[i] += d[i] / buf.numberOfChannels; }
-    const x = buf.sampleRate === SR_OUT ? mono : resample(mono, buf.sampleRate, SR_OUT);
+    const x = await decodeAudioFile(f);
     let row = pendingAudioRow;
     if (!row) { row = cleanRow({ kind: 'audio', name: f.name, pause: 0.5 }); addRow(row); } else pushUndo();
     row.name = f.name; row.start = 0; row.end = +(x.length / SR_OUT).toFixed(1);
@@ -541,7 +683,11 @@ worker.onmessage = ({ data: m }) => {
     pending.get(m.id)?.resolve(m); pending.delete(m.id);
   } else if (m.type === 'error') {
     if (m.id != null && pending.has(m.id)) { el.loadBar.hidden = true; pending.get(m.id).reject(new Error(m.message)); pending.delete(m.id); }
-    else { setStatus('Sprachmodell konnte nicht laden', 'bad'); showError(`Das Sprachmodell konnte nicht geladen werden: ${m.message}. Internetverbindung prüfen und die Seite neu laden.`); }
+    else {
+      setStatus('Sprachmodell konnte nicht laden', 'bad');
+      el.deviceInfo.textContent = `Das Sprachmodell konnte nicht geladen werden: ${m.message}.`;
+      if (!originals.size) showError(`Das Sprachmodell konnte nicht geladen werden: ${m.message}. Internetverbindung prüfen und die Seite neu laden.`);
+    }
   }
 };
 worker.onerror = (e) => { setStatus('Fehler im Sprachmodul', 'bad'); showError(`Fehler im Sprachmodul: ${e.message || 'unbekannt'}`); };
@@ -580,16 +726,33 @@ function showError(msg) {
 }
 
 function updateTx(sub) {
-  el.tx.disabled = !ready || busy;
+  const local = S.rows.some((row) => row.kind !== 'tts' && speakable(row));
+  const usingModel = needsModel(S.rows);
+  el.tx.disabled = busy || (!ready && (usingModel || !local));
   el.preview.disabled = !ready || busy;
-  el.rows.querySelectorAll('.tools button:first-child').forEach((b) => { b.disabled = !ready || busy; });
-  el.txSub.textContent = sub || (!ready ? 'Modell wird geladen' : 'Strg + Enter');
+  el.originalImport.disabled = originalLoading || busy;
+  el.rows.querySelectorAll('.tools button:first-child').forEach((b, i) => {
+    const row = S.rows[i];
+    b.disabled = busy || (row.kind === 'tts' ? !ready : !speakable(row));
+  });
+  el.txSub.textContent = sub || (local && !usingModel ? 'Lokale Aufnahmen' : !ready ? 'Modell wird geladen' : 'Strg + Enter');
 }
 
-const speakable = (r) => r.kind === 'audio' ? audioData.has(r.id) : parseRow(fillVars(r.text, S.vars)).parts.length > 0;
+function speakable(row) {
+  if (row.kind === 'audio') return audioData.has(row.id);
+  if (row.kind === 'original') return row.clips.length > 0 && row.clips.every((_, i) => resolveClip(row.clips, i, originals));
+  return parseRow(fillVars(row.text, S.vars)).parts.length > 0;
+}
+const needsModel = (rows) => rows.some((row) => row.kind === 'tts' && speakable(row));
 
 // One row -> { x, speechStart, speechEnd, lead, pauseAfter } at SR_OUT.
 async function renderRow(row, { first, last, label }) {
+  if (row.kind === 'original') {
+    const files = row.clips.map((_, i) => resolveClip(row.clips, i, originals));
+    const x = joinOriginalClips(await Promise.all(files.map(decodeOriginal)), SR_OUT);
+    if (!x.length) throw new Error('Die Originalzeile enthält kein hörbares Signal.');
+    return { x, speechStart: 0, speechEnd: x.length, lead: 0, pauseAfter: row.pause };
+  }
   if (row.kind === 'audio') {
     const data = audioData.get(row.id);
     const x = data.slice(Math.round(row.start * SR_OUT), Math.round((row.end || data.length / SR_OUT) * SR_OUT));
@@ -619,11 +782,14 @@ async function renderRow(row, { first, last, label }) {
 async function produce(rows, { addToHistory, name }) {
   const open = findVars(rows.filter((r) => r.kind === 'tts').map((r) => fillVars(r.text, S.vars)));
   if (open.length) throw new Error(`Bitte zuerst einen Wert für ${open.map((v) => '{' + v + '}').join(', ')} eintragen (Feld «Platzhalter» über den Zeilen).`);
-  const list = rows.filter(speakable);
-  if (!list.length) throw new Error('Bitte zuerst einen englischen Funkspruch ins Drehbuch schreiben.');
+  if (rows.some((r) => r.kind === 'original' && r.clips.length && !speakable(r))) {
+    throw new Error('Für dieses Drehbuch fehlen Originalaufnahmen. Bitte den passenden Player-Ordner wählen.');
+  }
+  const list = rows.filter(speakable).map((r) => r.kind === 'original' ? { ...r, clips: [...r.clips] } : r);
+  if (!list.length) throw new Error('Bitte Text eingeben oder eine Aufnahme ins Drehbuch einsetzen.');
   const rendered = [];
   for (let i = 0; i < list.length; i++) {
-    const label = list.length > 1 ? `Spreche Zeile ${i + 1} von ${list.length} …` : 'Spreche …';
+    const label = `Verarbeite Zeile ${i + 1} von ${list.length} …`;
     updateTx(label);
     rendered.push(await renderRow(list[i], { first: i === 0, last: i === list.length - 1, label }));
   }
@@ -634,31 +800,39 @@ async function produce(rows, { addToHistory, name }) {
   const blob = new Blob([bytes], { type: FORMATS[format].mime });
   const ttsRows = list.filter((r) => r.kind === 'tts');
   const voices = [...new Set(ttsRows.map((r) => r.voice))];
-  const voiceLabel = voices.length === 1 ? voiceById(voices[0])?.name : voices.length ? `${voices.length} Stimmen` : 'Audiodatei';
-  const text = list.map((r) => (r.kind === 'tts' ? fillVars(r.text, S.vars).replace(/\s+/g, ' ').trim() : `[${r.name}]`)).join(' / ');
-  const firstText = fillVars(ttsRows[0]?.text || '', S.vars).replace(/\[[^\]]*\]/g, ' ') || 'funkspruch';
+  const hasOriginals = list.some((r) => r.kind === 'original');
+  const voiceLabel = voices.length === 1 ? voiceById(voices[0])?.name : voices.length ? `${voices.length} Stimmen` : hasOriginals ? 'Dodge · Original' : 'Audiodatei';
+  const text = list.map((r) => {
+    if (r.kind === 'tts') return fillVars(r.text, S.vars).replace(/\s+/g, ' ').trim();
+    if (r.kind === 'original') return r.clips.map((id) => clipLabel(id, originals)).join(' ');
+    return `[${r.name}]`;
+  }).join(' / ');
+  const firstText = fillVars(ttsRows[0]?.text || '', S.vars).replace(/\[[^\]]*\]/g, ' ') || (hasOriginals ? text : 'funkspruch');
   const fileName = name ? cleanName(name, format) : fileNameFor(firstText, voices.length === 1 ? voices[0] : '', format);
-  const clip = { blob, url: URL.createObjectURL(blob), samples, text, voiceLabel, preset: S.preset, format, name: fileName };
+  const clip = { blob, url: URL.createObjectURL(blob), samples, text, voiceLabel, preset: ttsRows.length ? S.preset : null,
+    originalOnly: list.every((row) => row.kind === 'original'), format, name: fileName };
   if (addToHistory) addHistory(clip);
   return clip;
 }
 
-async function run(job) {
-  if (busy || !ready) return;
-  showError(''); busy = true; updateTx('Spreche …');
+async function run(rows, job) {
+  if (busy || (!ready && needsModel(rows))) return;
+  showError(''); busy = true; updateTx('Bereite Audio vor …');
   try { await job(); } catch (e) { showError(e.message); } finally { busy = false; updateTx(); }
 }
 
 function transmit() {
-  return run(async () => {
-    const clip = await produce(S.rows, { addToHistory: true, name: S.script });
+  const rows = S.rows;
+  return run(rows, async () => {
+    const clip = await produce(rows, { addToHistory: true, name: S.script });
     showClip(clip); play(clip);
   });
 }
 
 function exportRow(i) {
-  return run(async () => {
-    const clip = await produce([S.rows[i]], { addToHistory: true });
+  const rows = [S.rows[i]];
+  return run(rows, async () => {
+    const clip = await produce(rows, { addToHistory: true });
     await saveClip(clip, clip.name);
   });
 }
@@ -693,21 +867,25 @@ document.addEventListener('keydown', (e) => {
 });
 
 function previewRow(i) {
-  return run(async () => {
-    const clip = await produce([S.rows[i]], { addToHistory: false });
+  const rows = [S.rows[i]];
+  return run(rows, async () => {
+    const clip = await produce(rows, { addToHistory: false });
     play(clip);
     setTimeout(() => URL.revokeObjectURL(clip.url), 60000);
   });
 }
 
 el.tx.addEventListener('click', transmit);
-el.preview.addEventListener('click', () => run(async () => {
+el.preview.addEventListener('click', () => {
   const r = activeRow();
   const voice = r?.kind === 'tts' ? r.voice : S.voice;
-  const clip = await produce([cleanRow({ voice, text: 'Viper 1-1, radio check, how copy?' })], { addToHistory: false });
-  play(clip);
-  setTimeout(() => URL.revokeObjectURL(clip.url), 60000);
-}));
+  const rows = [cleanRow({ voice, text: 'Viper 1-1, radio check, how copy?' })];
+  return run(rows, async () => {
+    const clip = await produce(rows, { addToHistory: false });
+    play(clip);
+    setTimeout(() => URL.revokeObjectURL(clip.url), 60000);
+  });
+});
 
 /* ---------- Output, playback, saving ---------- */
 const audio = new Audio();
@@ -730,7 +908,7 @@ function showClip(clip) {
   current = clip;
   el.emptyOut.hidden = true; el.outRow.hidden = false;
   el.fname.value = clip.name;
-  el.meta.textContent = `${fmtNum(clip.samples.length / SR_OUT)} s · ${FORMATS[clip.format].label} · ${fmtNum(clip.blob.size / 1024, 0)} KB · ${clip.voiceLabel} · ${PRESETS[clip.preset].label}`;
+  el.meta.textContent = `${fmtNum(clip.samples.length / SR_OUT)} s · ${FORMATS[clip.format].label} · ${fmtNum(clip.blob.size / 1024, 0)} KB · ${clip.voiceLabel} · ${PRESETS[clip.preset]?.label ?? 'Originalklang'}`;
   drawWave();
 }
 
@@ -764,7 +942,7 @@ function cleanName(name, ext) {
 
 async function saveClip(clip, name) {
   const fileName = cleanName(name, clip.format);
-  if ('showSaveFilePicker' in window) {
+  if (!clip.originalOnly && 'showSaveFilePicker' in window) {
     try {
       const h = await window.showSaveFilePicker({ suggestedName: fileName, id: 'dcs-funk',
         types: [{ description: `${FORMATS[clip.format].label}-Audio`, accept: { [FORMATS[clip.format].mime]: ['.' + clip.format] } }] });
@@ -793,7 +971,7 @@ function renderHistory() {
     const t = document.createElement('div');
     const tt = document.createElement('span'); tt.className = 't'; tt.textContent = clip.text; tt.title = clip.text; tt.style.display = 'block';
     const m = document.createElement('span'); m.className = 'm';
-    m.textContent = `${clip.voiceLabel} · ${PRESETS[clip.preset].label} · ${fmtNum(clip.samples.length / SR_OUT)} s · ${FORMATS[clip.format].label}`;
+    m.textContent = `${clip.voiceLabel} · ${PRESETS[clip.preset]?.label ?? 'Originalklang'} · ${fmtNum(clip.samples.length / SR_OUT)} s · ${FORMATS[clip.format].label}`;
     t.append(tt, m);
     const d = document.createElement('button'); d.type = 'button'; d.className = 'dl'; d.textContent = 'Speichern';
     d.addEventListener('click', () => saveClip(clip, clip.name).catch((e) => showError(`Speichern fehlgeschlagen: ${e.message}`)));
@@ -804,10 +982,11 @@ function renderHistory() {
 
 /* ---------- Start ---------- */
 initControls();
+void initOriginals();
 renderHistory();
 drawWave();
 updateTx();
 save();
 setStatus('Lade Sprachmodell …');
 worker.postMessage({ type: 'load', backend: S.cpuOnly ? 'wasm' : 'auto', voices: VOICES.filter((v) => !v.note).map((v) => v.id) });
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});

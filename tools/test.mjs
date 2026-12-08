@@ -8,6 +8,39 @@ import { DCS_PROFILE_DB } from '../js/dcs-profile.js';
 import { phonemizeSentence, phonemesToIds, isPiper, piperSpeaker } from '../js/piper.js';
 import { parseRow, roundPause, formatPause, pauseToken, applyPronunciation, joinParts, assemble, speechRms, findVars, fillVars } from '../js/script.js';
 import { encode, encodeWav } from '../js/audio-io.js';
+import { cleanClipIds, indexPlayerFiles, resolveClip, joinOriginalClips } from '../js/originals.js';
+
+test('player folder import indexes original clips and ignores other roles', () => {
+  const file = (webkitRelativePath) => ({ webkitRelativePath });
+  const files = [file('Archive/Common/Player/Callsign/Dodge.wav'), file('Archive/Common/Player/Messages/IP INBOUND.wav'),
+    file('Archive/Common/ATC/Callsign/Dodge.wav')];
+  const indexed = indexPlayerFiles(files);
+  assert.equal(indexed.size, 2);
+  assert.equal(indexed.get('callsign/dodge.wav').file, files[0]);
+  assert.throws(() => indexPlayerFiles(files.slice(1)), /Player-Ordner/);
+  assert.throws(() => indexPlayerFiles([...files, file('Other/Common/Player/Callsign/Dodge.wav')]), /einzelnen/);
+  assert.deepEqual(cleanClipIds(['callsign/dodge.wav', null, 4, 'digit:1', 'digit:11']), ['callsign/dodge.wav', 'digit:1']);
+});
+
+test('digits follow their position within runs and use available variants', () => {
+  const files = new Map(['1-begin', '1-continue', '1-end', '9-continue'].map((n) => [`digits/${n}.wav`, n]));
+  const ids = ['callsign/dodge.wav', 'digit:1', 'digit:1', 'digit:1', 'messages/ip inbound.wav', 'digit:9'];
+  assert.deepEqual([1, 2, 3, 5].map((i) => resolveClip(ids, i, files)), ['1-begin', '1-continue', '1-end', '9-continue']);
+  assert.equal(resolveClip(['digit:1'], 0, files), '1-end');
+});
+
+test('original clips have short gaps and no changes to the input audio', () => {
+  const sampleRate = 1000;
+  const one = Float32Array.from({ length: 100 }, () => 0.5);
+  const two = Float32Array.from({ length: 80 }, () => -0.25);
+  const joined = joinOriginalClips([one, two], sampleRate);
+  assert.equal(joined.length, 205);
+  assert.equal(joined[20], 0.5);
+  assert.equal(joined[150], -0.25);
+  assert.ok(joined.slice(100, 125).every((n) => !n));
+  assert.ok(one.every((n) => n === 0.5));
+  assert.equal(joinOriginalClips([new Float32Array(80)], sampleRate).length, 0);
+});
 
 test('aviation numbers are read the way pilots say them', () => {
   assert.equal(toSpoken('Viper 1-1, fox 2.'), 'Viper one one, fox 2.');
